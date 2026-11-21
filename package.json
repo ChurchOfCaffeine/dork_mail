@@ -1,0 +1,24 @@
+{
+  "name": "dork-mail",
+  "private": true,
+  "packageManager": "pnpm@12.15.0",
+  "scripts": {
+    "build:functions": "pnpm --filter @dork-mail/functions build",
+    "build:web": "pnpm --filter @dork-mail/web build",
+    "build": "pnpm build:functions && pnpm build:web",
+    "dev": "pnpm --filter @dork-mail/web dev",
+    "gen-password-hash": "node scripts/gen-password-hash.mjs",
+    "backfill": "tsx functions/scripts/backfill.ts",
+    "deploy:init": "tsx scripts/init-deploy-config.ts",
+    "deploy:functions": "tsx scripts/deploy-functions.ts",
+    "deploy:web": "tsx scripts/deploy-web.ts",
+    "deploy:all": "pnpm deploy:functions && pnpm deploy:web"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cloudfront": "^3.1157.0",
+    "@aws-sdk/client-lambda": "^3.1157.0",
+    "@aws-sdk/client-s3": "^3.1157.0",
+    "bcryptjs": "^3.0.3",
+    "tsx": "^4.23.15"
+  }
+}
