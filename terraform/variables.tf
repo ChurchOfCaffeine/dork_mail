@@ -44,6 +44,17 @@ variable "admin_display_name" {
   default     = "Admin"
 }
 
+variable "max_aliases_per_user" {
+  description = "Most aliases a user can own. 0 means no limit."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.max_aliases_per_user >= 0 && floor(var.max_aliases_per_user) == var.max_aliases_per_user
+    error_message = "max_aliases_per_user must be a whole number, 0 or more."
+  }
+}
+
 variable "alert_email" {
   description = "Email address subscribed to alarms, such as inbound mail that failed to ingest. Empty skips the subscription; the alarms still show in CloudWatch."
   type        = string
