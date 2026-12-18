@@ -8,6 +8,9 @@
 #   - List users:                     user-index          entity=user, set only on profiles
 #   - List refresh tokens:            PK=user#<email>     SK begins_with refresh#
 #   - Redeem an authorization code:   PK=authcode#<hash>  SK=code
+#   - Resolve an alias:               PK=alias#<address>  SK=alias
+#   - List a user's aliases:          PK=user#<email>     SK begins_with alias#
+#     (both alias items are written and deleted together in one transaction)
 
 resource "aws_dynamodb_table" "main" {
   name         = "${local.name_prefix}-data"
