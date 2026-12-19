@@ -29,7 +29,7 @@ export const handler = async (
   }
 
   try {
-    const secret = await getParameter(JWT_PARAM, { decrypt: true }) as string;
+    const secret = await getParameter(JWT_PARAM, { decrypt: true, maxAge: 3600 }) as string;
     const payload = jwt.verify(token, secret, { algorithms: ["HS256"] }) as AuthTokenPayload;
 
     // The token outlives deletes and admin changes, so the current record decides.

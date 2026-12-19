@@ -161,7 +161,7 @@ async function updateProfile(email: string, expression: string, values?: Record<
 }
 
 async function signToken(user: User, ttlSeconds: number): Promise<string> {
-  const secret = await getParameter(JWT_PARAM, { decrypt: true }) as string;
+  const secret = await getParameter(JWT_PARAM, { decrypt: true, maxAge: 3600 }) as string;
   const now = Math.floor(Date.now() / 1000);
   const payload: AuthTokenPayload = { sub: user.email, iat: now, exp: now + ttlSeconds, isAdmin: user.isAdmin };
   return jwt.sign(payload, secret, { algorithm: "HS256" });
@@ -241,18 +241,27 @@ function rawBody(event: APIGatewayProxyEvent): string {
   return event.isBase64Encoded ? Buffer.from(event.body ?? "", "base64").toString("utf8") : event.body ?? "";
 }
 
-/** Bulwark reads `client_code` from an "authenticated" answer and treats any other type as bad credentials. */
+/**
+ * Speaks both Stalwart login dialects: 0.16 sends separate fields and reads `client_code`,
+ * 1.0 sends `query` and reads the code and state from `location`. Bulwark treats any other type as bad credentials.
+ */
 async function authCode(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
   const body = parseBody<{
     type?: string;
     accountName?: string;
     accountSecret?: string;
+    query?: string;
     clientId?: string;
     redirectUri?: string;
     codeChallenge?: string;
     codeChallengeMethod?: string;
   }>(rawBody(event));
-  if (body?.type !== "authCode" || !body.accountName || !body.accountSecret || !body.codeChallenge || body.codeChallengeMethod !== "S256") {
+  const query = new URLSearchParams(typeof body?.query === "string" ? body.query : "");
+  const clientId = query.get("client_id") ?? body?.clientId ?? "";
+  const redirectUri = query.get("redirect_uri") ?? body?.redirectUri ?? "";
+  const codeChallenge = query.get("code_challenge") ?? body?.codeChallenge;
+  const codeChallengeMethod = query.get("code_challenge_method") ?? body?.codeChallengeMethod;
+  if (body?.type !== "authCode" || !body.accountName || !body.accountSecret || !codeChallenge || codeChallengeMethod !== "S256") {
     return oauth(400, { type: "invalid", error: "invalid_request" });
   }
 
@@ -266,14 +275,25 @@ async function authCode(event: APIGatewayProxyEvent): Promise<APIGatewayProxyRes
       pk: `authcode#${sha256(code)}`,
       sk: "code",
       email: user.email,
-      clientId: body.clientId ?? "",
-      redirectUri: body.redirectUri ?? "",
-      codeChallenge: body.codeChallenge,
+      clientId,
+      redirectUri,
+      codeChallenge,
       expiresAt: nowSeconds() + AUTH_CODE_TTL_SECONDS,
       ttl: nowSeconds() + AUTH_CODE_TTL_SECONDS,
     },
   }));
-  return oauth(200, { type: "authenticated", client_code: code });
+  return oauth(200, { type: "authenticated", client_code: code, location: codeLocation(redirectUri, code, query.get("state")) });
+}
+
+function codeLocation(redirectUri: string, code: string, state: string | null): string | undefined {
+  try {
+    const url = new URL(redirectUri);
+    url.searchParams.set("code", code);
+    if (state) url.searchParams.set("state", state);
+    return url.toString();
+  } catch {
+    return undefined;
+  }
 }
 
 async function token(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
