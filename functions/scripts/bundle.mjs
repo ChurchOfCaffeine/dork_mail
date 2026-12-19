@@ -41,6 +41,7 @@ await Promise.all(
       minify: false,
       sourcemap: true,
       format: "cjs",
+      mainFields: ["module", "main"],
     });
 
     // Zip the bundle directory

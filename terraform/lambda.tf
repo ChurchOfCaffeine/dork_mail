@@ -123,7 +123,7 @@ resource "aws_lambda_function" "authorizer" {
   filename         = data.archive_file.stub.output_path
   source_code_hash = data.archive_file.stub.output_base64sha256
   timeout          = 5
-  memory_size      = 128
+  memory_size      = 1024
 
   tracing_config { mode = "PassThrough" }
   environment {
@@ -151,7 +151,7 @@ resource "aws_lambda_function" "api_auth" {
   source_code_hash = data.archive_file.stub.output_base64sha256
   # API Gateway gives up at 30 s; deleting a user with a lot of mail needs most of it.
   timeout     = 29
-  memory_size = 256
+  memory_size = 1024
 
   tracing_config { mode = "PassThrough" }
   environment { variables = local.lambda_env_common }
@@ -171,7 +171,7 @@ resource "aws_lambda_function" "api_jmap" {
   filename         = data.archive_file.stub.output_path
   source_code_hash = data.archive_file.stub.output_base64sha256
   timeout          = 29
-  memory_size      = 512
+  memory_size      = 1024
 
   tracing_config { mode = "PassThrough" }
   environment { variables = local.lambda_env_common }
