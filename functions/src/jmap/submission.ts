@@ -61,7 +61,7 @@ async function settleAttachments(ctx: Ctx, item: StoredEmail): Promise<{ stored:
 /** The caller's enabled alias at this address, if there is one. */
 async function sendableAlias(ctx: Ctx, address: string): Promise<Alias | undefined> {
   const alias = await getAlias(ctx.ddb, ctx.table, address);
-  return alias && alias.owner === ctx.email && alias.enabled ? alias : undefined;
+  return alias && alias.owner === ctx.email && alias.enabled && !alias.deletedAt ? alias : undefined;
 }
 
 /** The address an identity sends as, or null when it isn't one of the caller's. */

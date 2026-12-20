@@ -155,6 +155,7 @@ locals {
     "PATCH /api/auth/users/{email}"                  = aws_apigatewayv2_integration.auth.id
     "DELETE /api/auth/users/{email}"                 = aws_apigatewayv2_integration.auth.id
     "GET /api/aliases"                               = aws_apigatewayv2_integration.auth.id
+    "GET /api/aliases/settings"                      = aws_apigatewayv2_integration.auth.id
     "POST /api/aliases"                              = aws_apigatewayv2_integration.auth.id
     "PATCH /api/aliases/{address}"                   = aws_apigatewayv2_integration.auth.id
     "DELETE /api/aliases/{address}"                  = aws_apigatewayv2_integration.auth.id

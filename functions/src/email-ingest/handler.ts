@@ -152,6 +152,8 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
  * Plus-addressed mail (name+tag@domain) goes to the base address, which is
  * either a user or an enabled alias that delivers to its owner. Each mailbox
  * gets one copy; mail addressed to a user directly isn't marked as via an alias.
+ * A mailbox only gets mail while its owner's profile exists and isn't being
+ * deleted, so delivery can't bring back data for a deleted user.
  */
 async function localMailboxes(recipients: string[]): Promise<{ mailbox: string; via?: string }[]> {
   const candidates = [...new Set(
@@ -162,38 +164,66 @@ async function localMailboxes(recipients: string[]): Promise<{ mailbox: string; 
   )].slice(0, 50); // two keys each, and BatchGet takes at most 100
   if (!candidates.length) return [];
 
-  const items: Record<string, unknown>[] = [];
-  let keys: Record<string, unknown>[] | undefined = candidates.flatMap(address => [
+  const items = await batchGet(candidates.flatMap(address => [
     { pk: `user#${address}`, sk: "profile" },
     aliasKey(address),
-  ]);
-  while (keys?.length) {
+  ]));
+
+  const profiles = new Map<string, { deleting?: number }>();
+  for (const item of items) {
+    if (String(item.pk).startsWith("user#")) profiles.set(item.email as string, item);
+  }
+
+  const deliveries = new Map<string, string | undefined>();
+  for (const email of profiles.keys()) deliveries.set(email, undefined);
+  const viaAlias = new Map<string, string>();
+  for (const item of items as Partial<Alias>[]) {
+    if (!String(item.pk).startsWith("alias#")) continue;
+    if (!item.enabled || item.deletedAt) {
+      logger.info(item.deletedAt ? "Dropping mail for deleted alias" : "Dropping mail for disabled alias", { alias: item.address });
+      continue;
+    }
+    if (!deliveries.has(item.owner!) && !viaAlias.has(item.owner!)) viaAlias.set(item.owner!, item.address!);
+  }
+
+  // Owners reached only through an alias haven't been looked up yet.
+  const unseen = [...viaAlias.keys()].filter(owner => !profiles.has(owner));
+  for (let i = 0; i < unseen.length; i += 100) {
+    for (const item of await batchGet(unseen.slice(i, i + 100).map(owner => ({ pk: `user#${owner}`, sk: "profile" })))) {
+      profiles.set(item.email as string, item);
+    }
+  }
+  for (const [owner, via] of viaAlias) deliveries.set(owner, via);
+
+  return [...deliveries]
+    .filter(([mailbox]) => {
+      const profile = profiles.get(mailbox);
+      if (!profile || profile.deleting) {
+        logger.info("Dropping mail for a user that's gone or being deleted", { mailbox });
+        return false;
+      }
+      return true;
+    })
+    .map(([mailbox, via]) => ({ mailbox, via }));
+}
+
+async function batchGet(keys: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+  const items: Record<string, unknown>[] = [];
+  let pending: Record<string, unknown>[] | undefined = keys;
+  while (pending?.length) {
     const res: BatchGetCommandOutput = await ddb.send(new BatchGetCommand({
       RequestItems: {
         [TABLE]: {
-          Keys: keys,
-          ProjectionExpression: "pk, email, address, #owner, enabled",
+          Keys: pending,
+          ProjectionExpression: "pk, email, address, #owner, enabled, deletedAt, deleting",
           ExpressionAttributeNames: { "#owner": "owner" },
         },
       },
     }));
     items.push(...(res.Responses?.[TABLE] ?? []));
-    keys = res.UnprocessedKeys?.[TABLE]?.Keys;
+    pending = res.UnprocessedKeys?.[TABLE]?.Keys;
   }
-
-  const deliveries = new Map<string, string | undefined>();
-  for (const item of items) {
-    if (String(item.pk).startsWith("user#")) deliveries.set(item.email as string, undefined);
-  }
-  for (const item of items as Partial<Alias>[]) {
-    if (!String(item.pk).startsWith("alias#")) continue;
-    if (!item.enabled) {
-      logger.info("Dropping mail for disabled alias", { alias: item.address });
-      continue;
-    }
-    if (!deliveries.has(item.owner!)) deliveries.set(item.owner!, item.address);
-  }
-  return [...deliveries].map(([mailbox, via]) => ({ mailbox, via }));
+  return items;
 }
 
 async function storeAttachments(

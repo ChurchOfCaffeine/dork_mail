@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from "$app/state";
-  import { aliasLocalPartError, generateAliasLocalPart, type AliasPublic } from "@dork-mail/shared";
+  import { aliasLocalPartError, generateAliasLocalPart, type AliasPublic, type AliasSettings } from "@dork-mail/shared";
   import * as api from "#lib/api/client.ts";
   import { auth } from "#lib/stores/auth.svelte.ts";
   import { toasts } from "#lib/stores/toast.svelte.ts";
@@ -24,7 +24,18 @@
 
   let busy = $state<Record<string, boolean>>({});
 
-  let nameError = $derived(localPart.trim() ? aliasLocalPartError(localPart.trim().toLowerCase()) : null);
+  // Until settings load, assume the defaults; the server checks again either way.
+  let settings = $state<AliasSettings>({ customNames: true, reserved: [], maxPerUser: 0 });
+  // A name held back by a deleted alias, which an admin can release.
+  let heldBack = $state("");
+
+  let nameError = $derived(
+    localPart.trim()
+      ? aliasLocalPartError(localPart.trim().toLowerCase(), { reserved: settings.reserved, allowReserved: auth.isAdmin })
+      : null,
+  );
+
+  api.aliasSettings().then(s => (settings = s)).catch(() => {});
 
   $effect(() => {
     const target = owner;
@@ -34,7 +45,7 @@
   async function load(target: string) {
     loading = true; loadError = "";
     try {
-      list = await api.listAliases(target === auth.email ? {} : { owner: target });
+      list = await api.listAliases(target === auth.email ? undefined : target);
     } catch (e) {
       loadError = (e as Error).message;
     } finally {
@@ -51,10 +62,11 @@
   async function create(e: SubmitEvent) {
     e.preventDefault();
     if (nameError) { createError = nameError; return; }
-    createError = ""; creating = true;
+    createError = ""; heldBack = ""; creating = true;
+    const name = localPart.trim().toLowerCase();
     try {
       const alias = await api.createAlias({
-        localPart: localPart.trim().toLowerCase() || undefined,
+        localPart: (settings.customNames && name) || undefined,
         label: label.trim() || undefined,
         owner: managingOther ? owner : undefined,
       });
@@ -64,8 +76,21 @@
       toasts.show(copied ? `Created ${alias.address}, copied to clipboard` : `Created ${alias.address}`);
     } catch (err) {
       createError = (err as Error).message;
+      if (auth.isAdmin && name && createError.includes("held back")) heldBack = name.includes("@") ? name : `${name}@${domain}`;
     } finally {
       creating = false;
+    }
+  }
+
+  async function release() {
+    const address = heldBack;
+    if (!confirm(`Release ${address}? Anyone could then create it, and mail sent to it, such as password resets meant for its old owner, would reach them.`)) return;
+    try {
+      await api.deleteAlias(address, true);
+      heldBack = ""; createError = "";
+      toasts.show(`Released ${address}. Create it again now.`);
+    } catch (e) {
+      toasts.error((e as Error).message);
     }
   }
 
@@ -101,7 +126,8 @@
   }
 
   async function remove(alias: AliasPublic) {
-    if (!confirm(`Delete ${alias.address}? Mail sent to it will stop arriving, and the name is released. This can't be undone.`)) return;
+    const whose = alias.owner === auth.email ? "you" : alias.owner;
+    if (!confirm(`Delete ${alias.address}? Mail sent to it will stop arriving. The name stays reserved for ${whose}, so it can be created again later, but not by anyone else.`)) return;
     busy[alias.address] = true;
     try {
       await api.deleteAlias(alias.address);
@@ -128,6 +154,7 @@
         site, then disable or delete it if it starts getting spam. Each enabled alias also shows up as an identity in
         the mail app, so replies and new mail can go out from it.
       </p>
+      {#if settings.customNames}
       <div class="field">
         <label for="localPart">Name</label>
         <div class="address-input" class:invalid={nameError}>
@@ -147,18 +174,26 @@
         </div>
         {#if nameError}<p class="error">{nameError}</p>{/if}
       </div>
+      {:else}
+        <p class="hint">Alias names are generated, like <code>{generateAliasLocalPart()}@{domain}</code>. Ask an admin if you need a particular name.</p>
+      {/if}
       <div class="field">
         <label for="label">Note <span class="optional">(optional)</span></label>
         <input id="label" type="text" bind:value={label} placeholder="Where you're using it, e.g. Acme newsletter" maxlength="200" />
       </div>
-      {#if createError}<p class="error">{createError}</p>{/if}
+      {#if createError}
+        <p class="error">{createError}</p>
+        {#if heldBack}
+          <button type="button" class="btn" onclick={release}>Release {heldBack}</button>
+        {/if}
+      {/if}
       <button class="btn btn-primary" type="submit" disabled={creating || !!nameError}>
         <Icon name="plus" size={16} /> {creating ? "Creating…" : "Create alias"}
       </button>
     </form>
 
     <section class="card">
-      <h2>{managingOther ? "Their aliases" : "Your aliases"} {#if !loading}<span class="count">{list.length}</span>{/if}</h2>
+      <h2>{managingOther ? "Their aliases" : "Your aliases"} {#if !loading}<span class="count">{list.length}{settings.maxPerUser ? ` of ${settings.maxPerUser}` : ""}</span>{/if}</h2>
       {#if loading && !list.length}
         <p class="hint">Loading…</p>
       {:else if loadError}

@@ -16,6 +16,10 @@ admin_password_hash = "$2a$12$REPLACE_ME"
 
 # Optional cap on aliases per user. 0 (the default) means no limit.
 # max_aliases_per_user = 200
+# Who can choose alias names: "everyone" (default) or "admins".
+# alias_custom_names = "admins"
+# Extra names only admins can use for aliases, on top of the built-in list.
+# reserved_alias_names = ["ceo", "founders"]
 
 tags = {
   Environment = "prod"

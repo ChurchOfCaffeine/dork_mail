@@ -10,6 +10,7 @@ import type {
   AliasPublic,
   CreateAliasRequest,
   UpdateAliasRequest,
+  AliasSettings,
 } from "@dork-mail/shared";
 import { auth } from "#lib/stores/auth.svelte.ts";
 
@@ -106,13 +107,13 @@ export async function deleteUser(email: string) {
 
 // ─── Aliases ──────────────────────────────────────────────────────────────────
 
-/** The caller's aliases, or an admin's view of one owner's (`owner`) or everyone's (`all`). */
-export async function listAliases(opts: { owner?: string; all?: boolean } = {}) {
-  const qs = new URLSearchParams();
-  if (opts.owner) qs.set("owner", opts.owner);
-  if (opts.all) qs.set("all", "1");
-  const query = qs.toString();
-  return request<AliasPublic[]>("GET", `/aliases${query ? `?${query}` : ""}`);
+/** The caller's aliases, or (admins) another user's. */
+export async function listAliases(owner?: string) {
+  return request<AliasPublic[]>("GET", `/aliases${owner ? `?owner=${encodeURIComponent(owner)}` : ""}`);
+}
+
+export async function aliasSettings() {
+  return request<AliasSettings>("GET", "/aliases/settings");
 }
 
 export async function createAlias(req: CreateAliasRequest) {
@@ -123,8 +124,9 @@ export async function updateAlias(address: string, patch: UpdateAliasRequest) {
   return request<AliasPublic>("PATCH", `/aliases/${encodeURIComponent(address)}`, patch);
 }
 
-export async function deleteAlias(address: string) {
-  return request<void>("DELETE", `/aliases/${encodeURIComponent(address)}`);
+/** Leaves the name held for its owner; `release` (admins) frees it for anyone. */
+export async function deleteAlias(address: string, release = false) {
+  return request<void>("DELETE", `/aliases/${encodeURIComponent(address)}${release ? "?purge=1" : ""}`);
 }
 
 // ─── DNS / Setup Wizard ───────────────────────────────────────────────────────

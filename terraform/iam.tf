@@ -133,8 +133,8 @@ resource "aws_iam_role_policy" "api_auth" {
           "dynamodb:DeleteItem",
           "dynamodb:BatchWriteItem",
           "dynamodb:Query",
-          # Listing every alias (GET /api/aliases?all=1, admin only).
-          "dynamodb:Scan",
+          # Alias counts on the users list.
+          "dynamodb:BatchGetItem",
           # Alias writes use TransactWriteItems, which is authorized per item
           # (PutItem, UpdateItem, DeleteItem) plus ConditionCheckItem.
           "dynamodb:ConditionCheckItem",
