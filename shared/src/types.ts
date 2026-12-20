@@ -97,6 +97,10 @@ export interface User {
   failedLogins?: number;
   /** Unix seconds */
   lockedUntil?: number;
+  /** Live aliases this user owns, changed in the same transaction as each alias write */
+  aliasCount?: number;
+  /** Unix seconds; set when a delete starts, so nothing new is attached to the user meanwhile */
+  deleting?: number;
 }
 
 /** User record with sensitive fields omitted — safe to return from API */
@@ -105,6 +109,7 @@ export interface UserPublic {
   displayName: string;
   createdAt: string;
   isAdmin: boolean;
+  aliasCount?: number;
 }
 
 /**
@@ -126,6 +131,12 @@ export interface Alias {
   /** Disabled aliases drop incoming mail and can't be sent from */
   enabled: boolean;
   createdAt: string;
+  /**
+   * Set on a deleted alias. Only the lookup item is kept, as a tombstone:
+   * mail to it is dropped, and only the same owner can create the name again
+   * until an admin releases it.
+   */
+  deletedAt?: string;
   /** JMAP identity overrides; the owner's display name and signatures apply when unset */
   displayName?: string;
   textSignature?: string;
@@ -140,6 +151,16 @@ export interface CreateAliasRequest {
   label?: string;
   /** Admin only: the user to deliver to. Defaults to the caller. */
   owner?: string;
+}
+
+/** What the caller may do when creating aliases. */
+export interface AliasSettings {
+  /** False when only generated names are allowed for this caller */
+  customNames: boolean;
+  /** Names refused for this caller, beyond the built-in list (empty for admins) */
+  reserved: string[];
+  /** 0 means no limit */
+  maxPerUser: number;
 }
 
 export interface UpdateAliasRequest {

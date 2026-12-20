@@ -9,7 +9,6 @@
   if (!auth.isAdmin) goto("/admin/account");
 
   let users = $state<UserPublic[]>([]);
-  let aliasCounts = $state<Record<string, number>>({});
   let loading = $state(true);
   let loadError = $state("");
 
@@ -31,11 +30,7 @@
   async function load() {
     loading = true; loadError = "";
     try {
-      const [userList, aliasList] = await Promise.all([api.listUsers(), api.listAliases({ all: true })]);
-      users = userList;
-      const counts: Record<string, number> = {};
-      for (const a of aliasList) counts[a.owner] = (counts[a.owner] ?? 0) + 1;
-      aliasCounts = counts;
+      users = await api.listUsers();
     }
     catch (e) { loadError = (e as Error).message; }
     finally { loading = false; }
@@ -119,7 +114,7 @@
                   class="badge badge-aliases"
                   href={user.email === auth.email ? "/admin/aliases" : `/admin/aliases?owner=${encodeURIComponent(user.email)}`}
                   title="Manage aliases"
-                >{aliasCounts[user.email] ?? 0} alias{(aliasCounts[user.email] ?? 0) === 1 ? "" : "es"}</a>
+                >{user.aliasCount ?? 0} alias{user.aliasCount === 1 ? "" : "es"}</a>
               </div>
               {#if user.email !== auth.email}
                 <div class="user-actions">

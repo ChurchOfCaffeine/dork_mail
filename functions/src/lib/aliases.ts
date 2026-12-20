@@ -30,7 +30,8 @@ export async function listOwnerAliases(ddb: DynamoDBDocumentClient, table: strin
     aliases.push(...(res.Items ?? []) as Alias[]);
     startKey = res.LastEvaluatedKey;
   } while (startKey);
-  return aliases;
+  // Deleting an alias removes its index item, so this only guards against a half-finished write.
+  return aliases.filter(a => !a.deletedAt);
 }
 
 export type TransactItem = NonNullable<TransactWriteCommandInput["TransactItems"]>[number];

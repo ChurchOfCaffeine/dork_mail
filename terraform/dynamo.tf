@@ -10,7 +10,8 @@
 #   - Redeem an authorization code:   PK=authcode#<hash>  SK=code
 #   - Resolve an alias:               PK=alias#<address>  SK=alias
 #   - List a user's aliases:          PK=user#<email>     SK begins_with alias#
-#     (both alias items are written and deleted together in one transaction)
+#     (both alias items are written and deleted together in one transaction;
+#     deleting keeps the first as a tombstone with deletedAt, see auth.ts)
 
 resource "aws_dynamodb_table" "main" {
   name         = "${local.name_prefix}-data"

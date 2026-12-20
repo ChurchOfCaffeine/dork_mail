@@ -2,10 +2,26 @@
 
 export const ALIAS_LOCAL_PART_MAX = 64;
 
-/** Local parts that must keep reaching a real person or are used by mail infrastructure. */
+/**
+ * Local parts that must keep reaching a real person, are used by mail
+ * infrastructure, or that people would trust as the organization's own
+ * (support, billing). Whoever held one would get that mail and could send as
+ * it with valid DKIM, so only admins can create aliases with these names.
+ * Deployments add their own with the reserved_alias_names Terraform variable.
+ */
 export const RESERVED_LOCAL_PARTS = new Set([
-  "abuse", "admin", "administrator", "bounces", "hostmaster", "mailer-daemon",
-  "no-reply", "noreply", "postmaster", "root", "security", "webmaster",
+  // RFC 2142 and mail infrastructure
+  "abuse", "hostmaster", "mailer-daemon", "noc", "postmaster", "security", "usenet", "uucp", "webmaster", "www",
+  "bounce", "bounces", "dmarc", "dmarc-reports", "dkim", "mail", "mx", "smtp", "imap", "pop", "jmap",
+  "no-reply", "noreply", "do-not-reply", "donotreply",
+  // Administration
+  "admin", "administrator", "root", "sysadmin", "it", "ssl-admin", "ssladmin", "domains", "dns",
+  // Roles people trust
+  "billing", "accounts", "accounting", "finance", "invoices", "payments", "payroll",
+  "support", "help", "helpdesk", "info", "contact", "hello", "office", "team",
+  "sales", "marketing", "press", "media", "jobs", "careers", "hr",
+  "legal", "privacy", "compliance", "gdpr", "dpo", "trust", "safety",
+  "verify", "verification", "account", "accounts-security", "notifications", "alerts", "status",
 ]);
 
 /**
@@ -15,14 +31,22 @@ export const RESERVED_LOCAL_PARTS = new Set([
  */
 const LOCAL_PART_RE = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
 
-/** Returns an error message, or null when the local part is usable. */
-export function aliasLocalPartError(localPart: string): string | null {
+/**
+ * Returns an error message, or null when the local part is usable. `reserved`
+ * adds names on top of the built-in list; `allowReserved` is for admins.
+ */
+export function aliasLocalPartError(
+  localPart: string,
+  opts: { reserved?: Iterable<string>; allowReserved?: boolean } = {},
+): string | null {
   if (!localPart) return "Name is required";
   if (localPart.length > ALIAS_LOCAL_PART_MAX) return `Name must be ${ALIAS_LOCAL_PART_MAX} characters or fewer`;
   if (!LOCAL_PART_RE.test(localPart) || localPart.includes("..")) {
     return "Use lowercase letters, digits, dots, dashes or underscores, starting and ending with a letter or digit";
   }
-  if (RESERVED_LOCAL_PARTS.has(localPart)) return `"${localPart}" is reserved`;
+  if (!opts.allowReserved && (RESERVED_LOCAL_PARTS.has(localPart) || new Set(opts.reserved ?? []).has(localPart))) {
+    return `"${localPart}" is reserved; ask an admin if you need it`;
+  }
   return null;
 }
 

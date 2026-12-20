@@ -256,6 +256,8 @@ The setup wizard walks through all of this with live status indicators.
 | `admin_password_hash` | yes | — | bcrypt hash of admin password |
 | `admin_display_name` | no | `Admin` | Display name for admin user |
 | `max_aliases_per_user` | no | `0` | Most aliases a user can own. `0` means no limit. |
+| `alias_custom_names` | no | `everyone` | Who can choose alias names: `everyone`, or `admins` (everyone else gets generated names). |
+| `reserved_alias_names` | no | `[]` | Names only admins can use for aliases, on top of the built-in list. |
 | `web_subdomain` | no | `mail` | Subdomain prefix for the UI |
 | `aws_region` | no | `us-east-1` | Deployment region |
 | `ses_rule_set_name` | no | `dork-mail` | SES receipt rule set name |
@@ -334,7 +336,11 @@ An alias is an extra address on your domain that delivers to one user's inbox. I
 
 - lands in the owner's inbox, and searching the alias name finds it;
 - also works with plus addressing (`promo-company+tag@domain`);
-- is dropped while the alias is disabled, and stops arriving for good once it's deleted, which frees the name.
+- is dropped while the alias is disabled or deleted.
+
+Deleting an alias keeps its name reserved for the same owner, who can create it again later. Nobody else can take it, so mail meant for the old owner, like password resets from sites the alias was given to, can't reach someone new. An admin can release a name for anyone with `DELETE /api/aliases/<address>?purge=1`, or with the **Release** button that appears when creating it is refused. Deleting a user keeps their aliases' names reserved the same way.
+
+Role names that people trust or that mail systems use (`support`, `billing`, `security`, `postmaster`, `noreply` and others; see `shared/src/aliases.ts`) and the local part of `dmarc_report_email` are reserved: only admins can create aliases with them, for example to point `support@` at one person. Add your own with `reserved_alias_names`. Set `alias_custom_names = "admins"` to let everyone else create only generated names. A reserved name never blocks creating a *user* with that address.
 
 Every enabled alias appears in Bulwark as an identity next to your own address, so you can pick it as the From address when composing or replying, and your main address stays private. Alias identities use your display name and signature until you edit them in Bulwark's identity settings; setting one back to match your own makes it follow yours again. Aliases can't be created or deleted from Bulwark, only from the admin app. Addresses are unique across users and aliases.
 
@@ -345,7 +351,10 @@ curl -X POST https://mail.yourdomain.com/api/aliases \
   -H "Content-Type: application/json" \
   -d '{"localPart":"promo-company","label":"Acme newsletter"}'
 
-# List (admins: ?owner=<email> or ?all=1), disable, delete
+# What you may create (custom names allowed, extra reserved names, limit)
+curl https://mail.yourdomain.com/api/aliases/settings -H "Authorization: Bearer <token>"
+
+# List (admins: ?owner=<email>), disable, delete (admins: ?purge=1 also releases the name)
 curl https://mail.yourdomain.com/api/aliases -H "Authorization: Bearer <token>"
 curl -X PATCH https://mail.yourdomain.com/api/aliases/promo-company@yourdomain.com \
   -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"enabled":false}'
