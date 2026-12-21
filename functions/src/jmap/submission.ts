@@ -3,7 +3,7 @@ import { CopyObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { SendEmailCommand } from "@aws-sdk/client-sesv2";
 import isEmail from "validator/lib/isEmail";
-import type { Attachment, StoredEmail, User } from "@dork-mail/shared";
+import type { Alias, Attachment, StoredEmail, User } from "@dork-mail/shared";
 import { mailboxThreadKey, threadIdFor } from "../lib/mail-store";
 import { countDelta, readState } from "../lib/mail-state";
 import { MethodError, idsArg, resolveId, setError, type Args, type Ctx, type MethodResponse, type SetError } from "./context";
@@ -12,8 +12,13 @@ import { readBlob } from "./blobs";
 import { buildMime, type MimeAttachment } from "./mime";
 import { emailIdFor } from "./ids";
 import { applyPatch, commitWrites, deleteOwnBodies, destroyItem, patchFields, updateItem, type Write } from "./set";
+import { getAlias, listOwnerAliases, updateAliasItems } from "../lib/aliases";
 
 const IDENTITY_ID = "default";
+// Alias identities are "a" + the base64url address, so the id alone names the alias.
+const ALIAS_ID_RE = /^a[A-Za-z0-9_-]+$/;
+const aliasIdentityId = (address: string) => "a" + Buffer.from(address, "utf8").toString("base64url");
+const aliasForIdentityId = (id: string) => ALIAS_ID_RE.test(id) ? Buffer.from(id.slice(1), "base64url").toString("utf8") : null;
 const SUBMISSION_STATE = "0";
 const MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
 
@@ -53,12 +58,31 @@ async function settleAttachments(ctx: Ctx, item: StoredEmail): Promise<{ stored:
   return { stored, mime };
 }
 
+/** The caller's enabled alias at this address, if there is one. */
+async function sendableAlias(ctx: Ctx, address: string): Promise<Alias | undefined> {
+  const alias = await getAlias(ctx.ddb, ctx.table, address);
+  return alias && alias.owner === ctx.email && alias.enabled && !alias.deletedAt ? alias : undefined;
+}
+
+/** The address an identity sends as, or null when it isn't one of the caller's. */
+async function identityAddress(ctx: Ctx, identityId: unknown): Promise<string | null> {
+  if (identityId === undefined || identityId === IDENTITY_ID) return ctx.email;
+  const address = typeof identityId === "string" ? aliasForIdentityId(identityId) : null;
+  return address && await sendableAlias(ctx, address) ? address : null;
+}
+
 async function send(ctx: Ctx, sub: Args): Promise<Sent | SetError> {
-  if (sub.identityId !== undefined && sub.identityId !== IDENTITY_ID) return setError("invalidProperties", "Unknown identity", ["identityId"]);
+  const identity = await identityAddress(ctx, sub.identityId);
+  if (!identity) return setError("invalidProperties", "Unknown identity", ["identityId"]);
   const emailId = resolveId(ctx, String(sub.emailId ?? ""));
   const item = (await getItems(ctx, [emailId], true)).get(emailId);
   if (!item) return setError("invalidProperties", "Email not found", ["emailId"]);
-  if (item.from.address.toLowerCase() !== ctx.email) return setError("forbiddenFrom", `Mail can only be sent from ${ctx.email}`);
+  // From has to be the identity's address: the account's own, or one of its enabled aliases.
+  const fromAddress = item.from.address.toLowerCase().trim();
+  if (fromAddress !== identity) {
+    const allowed = sub.identityId === undefined && await sendableAlias(ctx, fromAddress);
+    if (!allowed) return setError("forbiddenFrom", `Mail with this identity can only be sent from ${identity}`);
+  }
 
   const envelope = sub.envelope as { rcptTo?: { email: string }[] } | null | undefined;
   const recipients = envelope?.rcptTo?.map(r => r.email)
@@ -72,7 +96,7 @@ async function send(ctx: Ctx, sub: Args): Promise<Sent | SetError> {
   if (raw.byteLength > MAX_MESSAGE_BYTES) return setError("tooLarge", "Message exceeds 40 MB");
 
   const res = await ctx.ses.send(new SendEmailCommand({
-    FromEmailAddress: ctx.email,
+    FromEmailAddress: fromAddress,
     Destination: { ToAddresses: recipients },
     Content: { Raw: { Data: raw } },
     ConfigurationSetName: ctx.sesConfigSet,
@@ -224,6 +248,10 @@ export async function submissionChanges(ctx: Ctx, args: Args): Promise<Args> {
 }
 
 // ─── Identity ───────────────────────────────────────────────────────────────
+//
+// The account's own address is the "default" identity. Each enabled alias is
+// one more, named and signed like the account unless the alias overrides it.
+// Aliases are created, disabled and deleted in the admin app, not over JMAP.
 
 async function profile(ctx: Ctx): Promise<User> {
   const res = await ctx.ddb.send(new GetCommand({ TableName: ctx.table, Key: { pk: `user#${ctx.email}`, sk: "profile" } }));
@@ -231,55 +259,107 @@ async function profile(ctx: Ctx): Promise<User> {
   return res.Item as User;
 }
 
-function identityState(user: User): string {
-  return createHash("sha256").update(JSON.stringify([user.displayName, user.textSignature, user.htmlSignature])).digest("base64url").slice(0, 16);
+interface Identities {
+  user: User;
+  aliases: Alias[];
+}
+
+async function loadIdentities(ctx: Ctx): Promise<Identities> {
+  const [user, aliases] = await Promise.all([profile(ctx), listOwnerAliases(ctx.ddb, ctx.table, ctx.email)]);
+  return { user, aliases: aliases.filter(a => a.enabled).sort((a, b) => a.address.localeCompare(b.address)) };
+}
+
+const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("base64url").slice(0, 16);
+
+/**
+ * Two halves: the account's name and signatures, which every identity can
+ * inherit, and the alias identities. A change to the first alone can be
+ * reported as an update to every identity; a change to the second can't be
+ * pieced together without history, so /changes asks the client to refetch.
+ */
+function identityState({ user, aliases }: Identities): string {
+  const own = hash([user.displayName, user.textSignature, user.htmlSignature]);
+  const rest = hash(aliases.map(a => [a.address, a.displayName, a.textSignature, a.htmlSignature]));
+  return `${own}.${rest}`;
+}
+
+function identityList({ user, aliases }: Identities) {
+  const base = { replyTo: null, bcc: null, mayDelete: false };
+  return [
+    {
+      ...base,
+      id: IDENTITY_ID,
+      name: user.displayName ?? "",
+      email: user.email,
+      textSignature: user.textSignature ?? "",
+      htmlSignature: user.htmlSignature ?? "",
+    },
+    ...aliases.map(a => ({
+      ...base,
+      id: aliasIdentityId(a.address),
+      name: a.displayName ?? user.displayName ?? "",
+      email: a.address,
+      textSignature: a.textSignature ?? user.textSignature ?? "",
+      htmlSignature: a.htmlSignature ?? user.htmlSignature ?? "",
+    })),
+  ];
 }
 
 export async function identityGet(ctx: Ctx, args: Args): Promise<Args> {
-  const user = await profile(ctx);
-  const ids = idsArg(args, "ids", 10);
-  const identity = {
-    id: IDENTITY_ID,
-    name: user.displayName ?? "",
-    email: user.email,
-    replyTo: null,
-    bcc: null,
-    textSignature: user.textSignature ?? "",
-    htmlSignature: user.htmlSignature ?? "",
-    mayDelete: false,
-  };
-  const found = !ids || ids.includes(IDENTITY_ID);
+  const identities = await loadIdentities(ctx);
+  const ids = idsArg(args, "ids", 500);
+  const all = identityList(identities);
+  const list = ids ? all.filter(i => ids.includes(i.id)) : all;
   return {
     accountId: ctx.accountId,
-    state: identityState(user),
-    list: found ? [identity] : [],
-    notFound: (ids ?? []).filter(id => id !== IDENTITY_ID),
+    state: identityState(identities),
+    list,
+    notFound: (ids ?? []).filter(id => !all.some(i => i.id === id)),
   };
 }
 
 export async function identityChanges(ctx: Ctx, args: Args): Promise<Args> {
-  const state = identityState(await profile(ctx));
-  const changed = args.sinceState !== state;
-  return { accountId: ctx.accountId, oldState: args.sinceState, newState: state, hasMoreChanges: false, created: [], updated: changed ? [IDENTITY_ID] : [], destroyed: [] };
+  const identities = await loadIdentities(ctx);
+  const state = identityState(identities);
+  const since = String(args.sinceState ?? "");
+  if (since === state) {
+    return { accountId: ctx.accountId, oldState: since, newState: state, hasMoreChanges: false, created: [], updated: [], destroyed: [] };
+  }
+  if (since.split(".")[1] !== state.split(".")[1]) throw new MethodError("cannotCalculateChanges");
+  const updated = identityList(identities).map(i => i.id);
+  return { accountId: ctx.accountId, oldState: since, newState: state, hasMoreChanges: false, created: [], updated, destroyed: [] };
 }
 
 export async function identitySet(ctx: Ctx, args: Args): Promise<Args> {
-  const oldState = identityState(await profile(ctx));
-  const forbidden = () => setError("forbidden", "This server has one identity per account");
-  const notCreated = Object.fromEntries(Object.keys((args.create ?? {}) as Args).map(k => [k, forbidden()]));
-  const notDestroyed = Object.fromEntries(((args.destroy ?? []) as string[]).map(k => [k, forbidden()]));
+  const before = await loadIdentities(ctx);
+  const oldState = identityState(before);
+  const manage = () => setError("forbidden", "Aliases are created and deleted in the admin app, under Aliases");
+  const notCreated = Object.fromEntries(Object.keys((args.create ?? {}) as Args).map(k => [k, manage()]));
+  const notDestroyed = Object.fromEntries(((args.destroy ?? []) as string[]).map(k => [k, manage()]));
   const updated: Record<string, null> = {};
   const notUpdated: Record<string, SetError> = {};
 
   for (const [id, patch] of Object.entries((args.update ?? {}) as Record<string, Args>)) {
-    if (id !== IDENTITY_ID) { notUpdated[id] = setError("notFound"); continue; }
+    const alias = id === IDENTITY_ID ? undefined : before.aliases.find(a => aliasIdentityId(a.address) === id);
+    if (id !== IDENTITY_ID && !alias) { notUpdated[id] = setError("notFound"); continue; }
+    const unknown = Object.keys(patch).filter(k => !["name", "textSignature", "htmlSignature", "replyTo", "bcc"].includes(k));
+    if (unknown.length) { notUpdated[id] = setError("invalidProperties", undefined, unknown); continue; }
     const fields: Record<string, string> = {};
     if (typeof patch.name === "string") fields.displayName = patch.name.trim();
     if (typeof patch.textSignature === "string") fields.textSignature = patch.textSignature;
     if (typeof patch.htmlSignature === "string") fields.htmlSignature = patch.htmlSignature;
-    const unknown = Object.keys(patch).filter(k => !["name", "textSignature", "htmlSignature", "replyTo", "bcc"].includes(k));
-    if (unknown.length) { notUpdated[id] = setError("invalidProperties", undefined, unknown); continue; }
-    if (Object.keys(fields).length) {
+
+    if (alias) {
+      // Setting an alias back to what it inherits drops the override, so it follows the account again.
+      const inherited: Record<string, string> = {
+        displayName: before.user.displayName ?? "",
+        textSignature: before.user.textSignature ?? "",
+        htmlSignature: before.user.htmlSignature ?? "",
+      };
+      const set = Object.fromEntries(Object.entries(fields).filter(([k, v]) => v !== inherited[k]));
+      const remove = Object.keys(fields).filter(k => fields[k] === inherited[k]);
+      if (!await updateAliasItems(ctx.ddb, ctx.table, alias, set, remove)) { notUpdated[id] = setError("notFound"); continue; }
+    } else if (Object.keys(fields).length) {
       const entries = Object.entries(fields);
       await ctx.ddb.send(new UpdateCommand({
         TableName: ctx.table,
@@ -295,7 +375,7 @@ export async function identitySet(ctx: Ctx, args: Args): Promise<Args> {
   return {
     accountId: ctx.accountId,
     oldState,
-    newState: identityState(await profile(ctx)),
+    newState: identityState(await loadIdentities(ctx)),
     created: null,
     updated: Object.keys(updated).length ? updated : null,
     destroyed: null,

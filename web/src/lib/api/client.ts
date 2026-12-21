@@ -7,6 +7,10 @@ import type {
   DnsCheckResult,
   DnsRecord,
   UserPublic,
+  AliasPublic,
+  CreateAliasRequest,
+  UpdateAliasRequest,
+  AliasSettings,
 } from "@dork-mail/shared";
 import { auth } from "#lib/stores/auth.svelte.ts";
 
@@ -80,9 +84,9 @@ export async function logout() {
   return request<void>("POST", "/auth/logout", undefined, true);
 }
 
-export async function createUser(email: string, password: string, displayName: string, isAdmin = false) {
-  return request<{ email: string; displayName: string }>(
-    "POST", "/auth/users", { email, password, displayName, isAdmin }
+export async function createUser(email: string, password: string, displayName: string, isAdmin = false, aliases?: string[]) {
+  return request<{ email: string; displayName: string; aliases: string[] }>(
+    "POST", "/auth/users", { email, password, displayName, isAdmin, aliases: aliases?.length ? aliases : undefined }
   );
 }
 
@@ -99,6 +103,30 @@ export async function updateUser(
 
 export async function deleteUser(email: string) {
   return request<void>("DELETE", `/auth/users/${encodeURIComponent(email)}`);
+}
+
+// ─── Aliases ──────────────────────────────────────────────────────────────────
+
+/** The caller's aliases, or (admins) another user's. */
+export async function listAliases(owner?: string) {
+  return request<AliasPublic[]>("GET", `/aliases${owner ? `?owner=${encodeURIComponent(owner)}` : ""}`);
+}
+
+export async function aliasSettings() {
+  return request<AliasSettings>("GET", "/aliases/settings");
+}
+
+export async function createAlias(req: CreateAliasRequest) {
+  return request<AliasPublic>("POST", "/aliases", req);
+}
+
+export async function updateAlias(address: string, patch: UpdateAliasRequest) {
+  return request<AliasPublic>("PATCH", `/aliases/${encodeURIComponent(address)}`, patch);
+}
+
+/** Leaves the name held for its owner; `release` (admins) frees it for anyone. */
+export async function deleteAlias(address: string, release = false) {
+  return request<void>("DELETE", `/aliases/${encodeURIComponent(address)}${release ? "?purge=1" : ""}`);
 }
 
 // ─── DNS / Setup Wizard ───────────────────────────────────────────────────────

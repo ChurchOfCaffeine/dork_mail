@@ -44,6 +44,39 @@ variable "admin_display_name" {
   default     = "Admin"
 }
 
+variable "max_aliases_per_user" {
+  description = "Most aliases a user can own. 0 means no limit."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.max_aliases_per_user >= 0 && floor(var.max_aliases_per_user) == var.max_aliases_per_user
+    error_message = "max_aliases_per_user must be a whole number, 0 or more."
+  }
+}
+
+variable "alias_custom_names" {
+  description = "Who can choose an alias's name: \"everyone\", or \"admins\" (everyone else gets generated names)."
+  type        = string
+  default     = "everyone"
+
+  validation {
+    condition     = contains(["everyone", "admins"], var.alias_custom_names)
+    error_message = "alias_custom_names must be \"everyone\" or \"admins\"."
+  }
+}
+
+variable "reserved_alias_names" {
+  description = "Names only admins can use for aliases, on top of the built-in list (support, billing, postmaster, ...). The local part of dmarc_report_email is always reserved."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for n in var.reserved_alias_names : can(regex("^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$", n))])
+    error_message = "reserved_alias_names must be lowercase local parts, without @ or the domain."
+  }
+}
+
 variable "alert_email" {
   description = "Email address subscribed to alarms, such as inbound mail that failed to ingest. Empty skips the subscription; the alarms still show in CloudWatch."
   type        = string

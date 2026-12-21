@@ -133,6 +133,11 @@ resource "aws_iam_role_policy" "api_auth" {
           "dynamodb:DeleteItem",
           "dynamodb:BatchWriteItem",
           "dynamodb:Query",
+          # Alias counts on the users list.
+          "dynamodb:BatchGetItem",
+          # Alias writes use TransactWriteItems, which is authorized per item
+          # (PutItem, UpdateItem, DeleteItem) plus ConditionCheckItem.
+          "dynamodb:ConditionCheckItem",
         ]
         Resource = [
           aws_dynamodb_table.main.arn,

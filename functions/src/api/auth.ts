@@ -6,6 +6,14 @@
  * PATCH  /api/auth/users/:email       (admin or self)
  * DELETE /api/auth/users/:email       (admin)
  *
+ * Aliases, extra addresses that deliver to one user:
+ * GET    /api/aliases                 own aliases (admin: ?owner=<email>)
+ * GET    /api/aliases/settings        what the caller may create
+ * POST   /api/aliases                 create an alias (admin may set owner)
+ * PATCH  /api/aliases/:address        (owner or admin)
+ * DELETE /api/aliases/:address        leaves a tombstone (owner or admin);
+ *                                     ?purge=1 releases the name for anyone (admin)
+ *
  * Token login in the shape of Stalwart's, which Bulwark Lite speaks:
  * POST   /api/auth                    password + PKCE challenge -> authorization code
  * POST   /auth/token                  authorization_code or refresh_token grant
@@ -30,13 +38,29 @@ import {
   DeleteCommand,
   QueryCommand,
   BatchWriteCommand,
+  BatchGetCommand,
+  type BatchGetCommandOutput,
 } from "@aws-sdk/lib-dynamodb";
 import { S3Client, ListObjectsV2Command, DeleteObjectsCommand } from "@aws-sdk/client-s3";
 import * as bcrypt from "bcryptjs";
 import * as jwt from "jsonwebtoken";
 import isEmail from "validator/lib/isEmail";
-import { MAIL_FOLDERS, type User, type UserPublic, type AuthTokenPayload } from "@dork-mail/shared";
-import { json, parseBody, withErrors } from "../lib/http";
+import {
+  MAIL_FOLDERS,
+  aliasLocalPartError,
+  generateAliasLocalPart,
+  type User,
+  type UserPublic,
+  type AuthTokenPayload,
+  type Alias,
+  type CreateAliasRequest,
+  type UpdateAliasRequest,
+  type AliasSettings,
+} from "@dork-mail/shared";
+import { json, parseBody, caller, withErrors } from "../lib/http";
+import {
+  aliasKey, ownerAliasKey, getAlias, listOwnerAliases, toPublic, transact, updateAliasItems, type TransactItem,
+} from "../lib/aliases";
 import { mailboxPk } from "../lib/mail-store";
 import { storeCounts, type FolderCounts } from "../lib/mail-state";
 import { accountIdFor } from "../jmap/ids";
@@ -44,7 +68,9 @@ import { accountIdFor } from "../jmap/ids";
 const logger = new Logger({ serviceName: "api-auth" });
 const metrics = new Metrics({ namespace: "DorkMail", serviceName: "api-auth" });
 
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
+  marshallOptions: { removeUndefinedValues: true },
+});
 const s3 = new S3Client({});
 
 const TABLE = process.env.TABLE_NAME!;
@@ -61,7 +87,22 @@ const AUTH_CODE_TTL_SECONDS = 300;
 const MAX_FAILED_LOGINS = 5;
 const LOCKOUT_BASE_SECONDS = 30;
 const LOCKOUT_MAX_SECONDS = 15 * 60;
+// 0 means no limit.
+const MAX_ALIASES_PER_USER = Math.max(0, parseInt(process.env.MAX_ALIASES_PER_USER ?? "0", 10) || 0);
+const MAX_ALIASES_ON_USER_CREATE = 25;
+// "admins" limits chosen alias names to admins; everyone else gets generated names.
+const ALIAS_CUSTOM_NAMES = process.env.ALIAS_CUSTOM_NAMES === "admins" ? "admins" : "everyone";
+const MAX_LABEL_LENGTH = 200;
+const GENERATE_ATTEMPTS = 5;
 // Compared against when the user doesn't exist, so unknown and known emails take the same time.
+/** Names only admins can use for aliases, on top of the built-in list: configured ones plus the DMARC report mailbox. */
+const RESERVED_ALIAS_NAMES = ((): string[] => {
+  const names: string[] = (process.env.RESERVED_ALIAS_NAMES ?? "").split(",").map(n => n.trim().toLowerCase()).filter(Boolean);
+  const dmarc = (process.env.DMARC_REPORT_EMAIL ?? "").toLowerCase().trim();
+  if (dmarc.endsWith(`@${DOMAIN}`)) names.push(dmarc.slice(0, -(DOMAIN.length + 1)).replace(/\+.*$/, ""));
+  return [...new Set(names)];
+})();
+
 const DUMMY_HASH = "$2b$12$70/x0EV03M8ImIJbfT9m6.LK3oek5xYDpzTcuAeFMnOJTyvxWOoMO";
 
 /** Minimum 12 chars, at least one uppercase, one digit, one special char */
@@ -85,6 +126,18 @@ export const handler = withErrors(logger, async (event: APIGatewayProxyEvent): P
   if (method === "POST" && path.endsWith("/login")) return login(event);
   if (method === "GET"  && path.endsWith("/users")) return listUsers(event);
   if (method === "POST" && path.endsWith("/users")) return createUser(event);
+
+  if (method === "GET" && path === "/api/aliases/settings") return aliasSettings(event);
+  if (path === "/api/aliases") {
+    if (method === "GET")  return listAliases(event);
+    if (method === "POST") return createAlias(event);
+  }
+  const aliasMatch = path.match(/^\/api\/aliases\/([^/]+)$/);
+  if (aliasMatch) {
+    const address = decodeURIComponent(aliasMatch[1]).toLowerCase().trim();
+    if (method === "PATCH")  return updateAlias(event, address);
+    if (method === "DELETE") return deleteAlias(event, address);
+  }
 
   const userEmailMatch = path.match(/\/users\/([^/]+)$/);
   if (userEmailMatch) {
@@ -384,7 +437,7 @@ async function createUser(event: APIGatewayProxyEvent): Promise<APIGatewayProxyR
     return json(403, { ok: false, error: "Admin only" });
   }
 
-  const body = parseBody<{ email: string; password: string; displayName: string; isAdmin?: boolean }>(event.body);
+  const body = parseBody<{ email: string; password: string; displayName: string; isAdmin?: boolean; aliases?: string[] }>(event.body);
   if (!body?.email || !body?.password || !body?.displayName) {
     return json(400, { ok: false, error: "email, password, displayName required" });
   }
@@ -397,6 +450,25 @@ async function createUser(event: APIGatewayProxyEvent): Promise<APIGatewayProxyR
   if (!isEmail(email) || !email.endsWith(`@${DOMAIN}`)) {
     return json(400, { ok: false, error: `Email must be an address on ${DOMAIN}` });
   }
+
+  if (body.aliases !== undefined && !Array.isArray(body.aliases)) {
+    return json(400, { ok: false, error: "aliases must be a list of names" });
+  }
+  const aliasInputs = body.aliases ?? [];
+  if (aliasInputs.length > MAX_ALIASES_ON_USER_CREATE) {
+    return json(400, { ok: false, error: `At most ${MAX_ALIASES_ON_USER_CREATE} aliases can be created with a user` });
+  }
+  const aliasAddresses: string[] = [];
+  for (const input of aliasInputs) {
+    const parsed = parseAliasAddress(String(input), true);
+    if ("error" in parsed) return json(400, { ok: false, error: parsed.error });
+    if (parsed.address === email) return json(400, { ok: false, error: "An alias can't be the user's own address" });
+    if (!aliasAddresses.includes(parsed.address)) aliasAddresses.push(parsed.address);
+  }
+  if (MAX_ALIASES_PER_USER && aliasAddresses.length > MAX_ALIASES_PER_USER) {
+    return json(400, { ok: false, error: `Users can have at most ${MAX_ALIASES_PER_USER} aliases` });
+  }
+
   const now = new Date().toISOString();
   const passwordHash = await bcrypt.hash(body.password, 12);
 
@@ -409,24 +481,26 @@ async function createUser(event: APIGatewayProxyEvent): Promise<APIGatewayProxyR
     createdAt: now,
     isAdmin: body.isAdmin === true,
     entity: "user",
+    aliasCount: aliasAddresses.length,
   };
 
-  try {
-    await ddb.send(new PutCommand({
-      TableName: TABLE,
-      Item: user,
-      ConditionExpression: "attribute_not_exists(pk)",
-    }));
-  } catch (err) {
-    if ((err as Error).name === "ConditionalCheckFailedException") {
-      return json(409, { ok: false, error: "User already exists" });
-    }
-    throw err;
-  }
+  const aliases = aliasAddresses.map((address): Alias => ({
+    ...aliasKey(address), address, owner: email, enabled: true, createdAt: now,
+  }));
+  // A user address can't also be an alias, in either order of creation.
+  const failed = await transact(ddb, [
+    { item: { Put: { TableName: TABLE, Item: user, ConditionExpression: "attribute_not_exists(pk)" } }, conflict: "User already exists" },
+    {
+      item: { ConditionCheck: { TableName: TABLE, Key: aliasKey(email), ConditionExpression: "attribute_not_exists(pk)" } },
+      conflict: `${email} is an alias, or was one and its name is held back. Delete it, then release it with DELETE /api/aliases/${email}?purge=1`,
+    },
+    ...aliases.flatMap(a => aliasWrites(a)),
+  ]);
+  if (failed) return json(409, { ok: false, error: failed });
   await startMailboxCounts(email);
 
-  logger.info("User created", { email });
-  return json(201, { ok: true, data: { email, displayName: body.displayName } });
+  logger.info("User created", { email, aliases: aliasAddresses.length });
+  return json(201, { ok: true, data: { email, displayName: body.displayName, aliases: aliasAddresses } });
 }
 
 async function listUsers(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
@@ -447,6 +521,24 @@ async function listUsers(event: APIGatewayProxyEvent): Promise<APIGatewayProxyRe
     users.push(...(page.Items ?? []) as UserPublic[]);
     startKey = page.LastEvaluatedKey;
   } while (startKey);
+
+  // Alias counts live on the profile items, which the index doesn't project; read them directly.
+  const counts = new Map<string, number | undefined>();
+  for (let i = 0; i < users.length; i += 100) {
+    let keys: Record<string, unknown>[] | undefined = users.slice(i, i + 100).map(u => ({ pk: `user#${u.email}`, sk: "profile" }));
+    while (keys?.length) {
+      const res: BatchGetCommandOutput = await ddb.send(new BatchGetCommand({
+        RequestItems: { [TABLE]: { Keys: keys, ProjectionExpression: "email, aliasCount" } },
+      }));
+      for (const item of res.Responses?.[TABLE] ?? []) counts.set(item.email as string, item.aliasCount as number | undefined);
+      keys = res.UnprocessedKeys?.[TABLE]?.Keys;
+    }
+  }
+  // Profiles from before alias counts were kept are counted once, here.
+  await Promise.all(users.filter(u => counts.get(u.email) === undefined).map(async u => {
+    counts.set(u.email, (await ensureAliasCount(u.email))?.aliasCount);
+  }));
+  for (const u of users) u.aliasCount = counts.get(u.email) ?? 0;
 
   users.sort((a, b) => a.email.localeCompare(b.email));
   return json(200, { ok: true, data: users });
@@ -537,13 +629,31 @@ async function deleteUser(event: APIGatewayProxyEvent, targetEmail: string): Pro
   const callerEmail = event.requestContext.authorizer?.userEmail as string;
   if (callerEmail === targetEmail) return json(400, { ok: false, error: "Cannot delete your own account" });
 
+  // Marked first: alias creation and mail delivery both refuse a user being deleted,
+  // so nothing new is attached once the aliases below have been listed.
+  try {
+    await ddb.send(new UpdateCommand({
+      TableName: TABLE,
+      Key: { pk: `user#${targetEmail}`, sk: "profile" },
+      UpdateExpression: "SET deleting = if_not_exists(deleting, :now)",
+      ConditionExpression: "attribute_exists(pk)",
+      ExpressionAttributeValues: { ":now": nowSeconds() },
+    }));
+  } catch (err) {
+    if ((err as Error).name === "ConditionalCheckFailedException") return json(404, { ok: false, error: "User not found" });
+    throw err;
+  }
+
   // The profile goes last, so a delete that times out still lists the user and can be run again.
+  // Aliases become tombstones before the index items that list them go, for the same reason.
+  const ownedAliases = await listOwnerAliases(ddb, TABLE, targetEmail);
+  await Promise.all(ownedAliases.map(a => ddb.send(new PutCommand({ TableName: TABLE, Item: tombstone(a) }))));
   await deletePartition(mailboxPk(targetEmail));
   await deleteAccountObjects(accountIdFor(targetEmail));
   await deletePartition(`user#${targetEmail}`, "profile");
   await ddb.send(new DeleteCommand({ TableName: TABLE, Key: { pk: `user#${targetEmail}`, sk: "profile" } }));
 
-  logger.info("User deleted", { targetEmail, by: callerEmail });
+  logger.info("User deleted", { targetEmail, by: callerEmail, aliases: ownedAliases.length });
   return json(200, { ok: true });
 }
 
@@ -597,4 +707,279 @@ async function revokeRefreshTokens(email: string): Promise<void> {
   await Promise.all((items.Items ?? []).map(key =>
     ddb.send(new DeleteCommand({ TableName: TABLE, Key: { pk: key.pk, sk: key.sk } })),
   ));
+}
+
+// ─── Aliases ──────────────────────────────────────────────────────────────────
+
+/** A deleted alias's lookup item: drops mail, can't be sent from, and holds the name for its owner. */
+function tombstone(alias: Alias): Alias {
+  return {
+    ...aliasKey(alias.address),
+    address: alias.address,
+    owner: alias.owner,
+    enabled: false,
+    createdAt: alias.createdAt,
+    deletedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Writes that create an alias: both items, guarded against clashing with a
+ * user or another alias. A tombstone only gives way to its own owner.
+ */
+function aliasWrites(alias: Alias): { item: TransactItem; conflict: string }[] {
+  const taken = `${alias.address} is already taken`;
+  return [
+    { item: { ConditionCheck: { TableName: TABLE, Key: { pk: `user#${alias.address}`, sk: "profile" }, ConditionExpression: "attribute_not_exists(pk)" } }, conflict: taken },
+    {
+      item: {
+        Put: {
+          TableName: TABLE,
+          Item: alias,
+          ConditionExpression: "attribute_not_exists(pk) OR (#owner = :owner AND attribute_exists(deletedAt))",
+          ExpressionAttributeNames: { "#owner": "owner" },
+          ExpressionAttributeValues: { ":owner": alias.owner },
+        },
+      },
+      conflict: taken,
+    },
+    { item: { Put: { TableName: TABLE, Item: { ...alias, ...ownerAliasKey(alias.owner, alias.address) } } }, conflict: taken },
+  ];
+}
+
+/** Explains a taken name, so a held-back one isn't reported as simply in use. */
+async function takenMessage(address: string, owner: string): Promise<string> {
+  const existing = await getAlias(ddb, TABLE, address);
+  if (existing?.deletedAt && existing.owner !== owner) {
+    return `${address} belonged to an alias that was deleted. Its name is held back so mail meant for its old owner can't reach anyone else; an admin can release it.`;
+  }
+  return `${address} is already taken`;
+}
+
+/** Accepts a bare local part or a full address on this domain. */
+function parseAliasAddress(input: string, allowReserved: boolean): { address: string } | { error: string } {
+  const value = input.toLowerCase().trim();
+  let localPart = value;
+  if (value.includes("@")) {
+    if (!value.endsWith(`@${DOMAIN}`)) return { error: `Aliases must be on ${DOMAIN}` };
+    localPart = value.slice(0, -(DOMAIN.length + 1));
+  }
+  const error = aliasLocalPartError(localPart, { reserved: RESERVED_ALIAS_NAMES, allowReserved });
+  return error ? { error } : { address: `${localPart}@${DOMAIN}` };
+}
+
+function cleanLabel(label: unknown): string | undefined {
+  if (typeof label !== "string") return undefined;
+  return label.replace(/[\r\n]+/g, " ").trim().slice(0, MAX_LABEL_LENGTH) || undefined;
+}
+
+/**
+ * The owner's profile, with aliasCount filled in. Profiles from before the
+ * count was kept are counted once from the index items and stored; after that
+ * every alias write adjusts it in the same transaction.
+ */
+async function ensureAliasCount(owner: string): Promise<User | undefined> {
+  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: { pk: `user#${owner}`, sk: "profile" }, ConsistentRead: true }));
+  const profile = res.Item as User | undefined;
+  if (!profile || typeof profile.aliasCount === "number") return profile;
+
+  let count = 0;
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const page = await ddb.send(new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
+      ExpressionAttributeValues: { ":pk": `user#${owner}`, ":prefix": "alias#" },
+      Select: "COUNT",
+      ConsistentRead: true,
+      ExclusiveStartKey: startKey,
+    }));
+    count += page.Count ?? 0;
+    startKey = page.LastEvaluatedKey;
+  } while (startKey);
+
+  try {
+    await ddb.send(new UpdateCommand({
+      TableName: TABLE,
+      Key: { pk: `user#${owner}`, sk: "profile" },
+      UpdateExpression: "SET aliasCount = :n",
+      ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(aliasCount)",
+      ExpressionAttributeValues: { ":n": count },
+    }));
+    return { ...profile, aliasCount: count };
+  } catch (err) {
+    if ((err as Error).name !== "ConditionalCheckFailedException") throw err;
+    // Someone else stored it first, or the user is gone.
+    const again = await ddb.send(new GetCommand({ TableName: TABLE, Key: { pk: `user#${owner}`, sk: "profile" }, ConsistentRead: true }));
+    return again.Item as User | undefined;
+  }
+}
+
+function aliasSettings(event: APIGatewayProxyEvent): APIGatewayProxyResult {
+  const { isAdmin } = caller(event);
+  const settings: AliasSettings = {
+    customNames: isAdmin || ALIAS_CUSTOM_NAMES === "everyone",
+    reserved: isAdmin ? [] : RESERVED_ALIAS_NAMES,
+    maxPerUser: MAX_ALIASES_PER_USER,
+  };
+  return json(200, { ok: true, data: settings });
+}
+
+async function listAliases(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
+  const { email: callerEmail, isAdmin } = caller(event);
+  const owner = event.queryStringParameters?.owner?.toLowerCase().trim() || callerEmail;
+  if (owner !== callerEmail && !isAdmin) return json(403, { ok: false, error: "Admin only" });
+
+  const aliases = await listOwnerAliases(ddb, TABLE, owner);
+  aliases.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return json(200, { ok: true, data: aliases.map(toPublic) });
+}
+
+async function createAlias(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
+  const { email: callerEmail, isAdmin } = caller(event);
+  const body = parseBody<CreateAliasRequest>(event.body) ?? {};
+  const owner = body.owner?.toLowerCase().trim() || callerEmail;
+  if (owner !== callerEmail && !isAdmin) return json(403, { ok: false, error: "You can only create aliases for yourself" });
+
+  const requested = body.localPart?.trim();
+  if (requested && !isAdmin && ALIAS_CUSTOM_NAMES === "admins") {
+    return json(403, { ok: false, error: "Only admins can choose alias names. Leave the name blank to get a generated one." });
+  }
+  let parsedRequest: { address: string } | undefined;
+  if (requested) {
+    const parsed = parseAliasAddress(requested, isAdmin);
+    if ("error" in parsed) return json(400, { ok: false, error: parsed.error });
+    // Also keeps the transaction from touching user#<owner>/profile twice, which DynamoDB rejects.
+    if (parsed.address === owner) return json(409, { ok: false, error: `${parsed.address} is already taken` });
+    parsedRequest = parsed;
+  }
+
+  const profile = await ensureAliasCount(owner);
+  if (!profile || profile.deleting) return json(404, { ok: false, error: "User not found" });
+  const tooMany = `Users can have at most ${MAX_ALIASES_PER_USER} aliases`;
+  if (MAX_ALIASES_PER_USER && (profile.aliasCount ?? 0) >= MAX_ALIASES_PER_USER) return json(400, { ok: false, error: tooMany });
+
+  // The count goes up in the same transaction, so the limit holds even for requests at the same moment,
+  // and a user marked for deletion can't gain an alias.
+  const countUp: TransactItem = {
+    Update: {
+      TableName: TABLE,
+      Key: { pk: `user#${owner}`, sk: "profile" },
+      UpdateExpression: "ADD aliasCount :one",
+      ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(deleting)"
+        + (MAX_ALIASES_PER_USER ? " AND aliasCount < :max" : ""),
+      ExpressionAttributeValues: { ":one": 1, ...(MAX_ALIASES_PER_USER ? { ":max": MAX_ALIASES_PER_USER } : {}) },
+    },
+  };
+
+  const label = cleanLabel(body.label);
+  const attempts = parsedRequest ? 1 : GENERATE_ATTEMPTS;
+  for (let i = 0; i < attempts; i++) {
+    const address = parsedRequest?.address ?? `${generateAliasLocalPart()}@${DOMAIN}`;
+    const alias: Alias = { ...aliasKey(address), address, owner, label, enabled: true, createdAt: new Date().toISOString() };
+    const failed = await transact(ddb, [{ item: countUp, conflict: "owner" }, ...aliasWrites(alias)]);
+    if (!failed) {
+      logger.info("Alias created", { address, owner, by: callerEmail });
+      return json(201, { ok: true, data: toPublic(alias) });
+    }
+    if (failed === "owner") {
+      const now = await ensureAliasCount(owner);
+      if (!now || now.deleting) return json(404, { ok: false, error: "User not found" });
+      return json(400, { ok: false, error: tooMany });
+    }
+    if (parsedRequest) return json(409, { ok: false, error: await takenMessage(address, owner) });
+  }
+  return json(409, { ok: false, error: "Couldn't generate an unused name, try again" });
+}
+
+/** Loads a live alias and checks the caller may change it. */
+async function ownedAlias(event: APIGatewayProxyEvent, address: string): Promise<Alias | APIGatewayProxyResult> {
+  const { email: callerEmail, isAdmin } = caller(event);
+  const alias = await getAlias(ddb, TABLE, address);
+  // Same 404 for missing, deleted and someone else's, so aliases can't be probed.
+  if (!alias || alias.deletedAt || (alias.owner !== callerEmail && !isAdmin)) return json(404, { ok: false, error: "Alias not found" });
+  return alias;
+}
+
+async function updateAlias(event: APIGatewayProxyEvent, address: string): Promise<APIGatewayProxyResult> {
+  const body = parseBody<UpdateAliasRequest>(event.body);
+  if (!body) return json(400, { ok: false, error: "Body required" });
+
+  const alias = await ownedAlias(event, address);
+  if ("statusCode" in alias) return alias;
+
+  const set: Record<string, unknown> = {};
+  const remove: string[] = [];
+  const updated: Alias = { ...alias };
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== "boolean") return json(400, { ok: false, error: "enabled must be true or false" });
+    set.enabled = updated.enabled = body.enabled;
+  }
+  if (body.label !== undefined) {
+    const label = cleanLabel(body.label);
+    if (label) set.label = label;
+    else remove.push("label");
+    updated.label = label;
+  }
+  if (!Object.keys(set).length && !remove.length) return json(400, { ok: false, error: "Nothing to update" });
+
+  if (!await updateAliasItems(ddb, TABLE, alias, set, remove)) return json(404, { ok: false, error: "Alias not found" });
+  logger.info("Alias updated", { address, by: caller(event).email });
+  return json(200, { ok: true, data: toPublic(updated) });
+}
+
+/**
+ * Deleting leaves a tombstone, so the address can't pass to someone else who
+ * would then get mail meant for the old owner. ?purge=1 (admins) removes the
+ * alias or its tombstone outright and frees the name for anyone.
+ */
+async function deleteAlias(event: APIGatewayProxyEvent, address: string): Promise<APIGatewayProxyResult> {
+  const { email: callerEmail, isAdmin } = caller(event);
+  const purge = event.queryStringParameters?.purge === "1";
+  if (purge && !isAdmin) return json(403, { ok: false, error: "Only admins can release an alias name" });
+
+  const alias = await getAlias(ddb, TABLE, address);
+  if (!alias || (alias.owner !== callerEmail && !isAdmin) || (alias.deletedAt && !purge)) {
+    return json(404, { ok: false, error: "Alias not found" });
+  }
+
+  if (alias.deletedAt) {
+    try {
+      await ddb.send(new DeleteCommand({ TableName: TABLE, Key: aliasKey(address), ConditionExpression: "attribute_exists(deletedAt)" }));
+    } catch (err) {
+      if ((err as Error).name !== "ConditionalCheckFailedException") throw err;
+      return json(409, { ok: false, error: "The alias changed meanwhile, try again" });
+    }
+    logger.info("Alias name released", { address, formerOwner: alias.owner, by: callerEmail });
+    return json(200, { ok: true });
+  }
+
+  const ownerProfile = await ensureAliasCount(alias.owner);
+  const items: { item: TransactItem; conflict: string }[] = [
+    { item: { Delete: { TableName: TABLE, Key: ownerAliasKey(alias.owner, address) } }, conflict: "changed" },
+    {
+      item: purge
+        ? { Delete: { TableName: TABLE, Key: aliasKey(address), ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(deletedAt)" } }
+        : { Put: { TableName: TABLE, Item: tombstone(alias), ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(deletedAt)" } },
+      conflict: "changed",
+    },
+  ];
+  if (ownerProfile) {
+    items.push({
+      item: {
+        Update: {
+          TableName: TABLE,
+          Key: { pk: `user#${alias.owner}`, sk: "profile" },
+          UpdateExpression: "ADD aliasCount :minus",
+          ConditionExpression: "attribute_exists(pk)",
+          ExpressionAttributeValues: { ":minus": -1 },
+        },
+      },
+      conflict: "changed",
+    });
+  }
+  if (await transact(ddb, items)) return json(409, { ok: false, error: "The alias changed meanwhile, try again" });
+
+  logger.info(purge ? "Alias deleted and released" : "Alias deleted", { address, owner: alias.owner, by: callerEmail });
+  return json(200, { ok: true });
 }
