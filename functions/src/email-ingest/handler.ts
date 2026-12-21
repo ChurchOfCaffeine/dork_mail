@@ -9,15 +9,16 @@ import { Logger } from "@aws-lambda-powertools/logger";
 import { Metrics, MetricUnit } from "@aws-lambda-powertools/metrics";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, BatchGetCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, BatchGetCommand, type BatchGetCommandOutput } from "@aws-sdk/lib-dynamodb";
 import { simpleParser, type AddressObject } from "mailparser";
-import type { StoredEmail, EmailAddress, Attachment, MailFolder } from "@dork-mail/shared";
+import type { StoredEmail, EmailAddress, Attachment, MailFolder, Alias } from "@dork-mail/shared";
 import isEmail from "validator/lib/isEmail";
 import {
   emailSk, mailboxPk, mailboxFolderKey, mailboxThreadKey, makeSnippet, makeSearchText, storeBodies, threadIdFor,
 } from "../lib/mail-store";
 import { CommitConflict, commitChange, countDelta } from "../lib/mail-state";
 import { emailIdFor } from "../jmap/ids";
+import { aliasKey } from "../lib/aliases";
 
 const logger = new Logger({ serviceName: "email-ingest" });
 const metrics = new Metrics({ namespace: "DorkMail", serviceName: "email-ingest" });
@@ -80,8 +81,8 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
   const spam = envelope?.spam ?? (virus || headerFail("x-ses-spam-verdict"));
   const folder: MailFolder = spam ? "spam" : "inbox";
 
-  const mailboxes = await localMailboxes(envelope?.recipients ?? [...toAddresses, ...ccAddresses].map(a => a.address));
-  if (!mailboxes.length) {
+  const deliveries = await localMailboxes(envelope?.recipients ?? [...toAddresses, ...ccAddresses].map(a => a.address));
+  if (!deliveries.length) {
     logger.warn("No local mailbox for recipients", { key, recipients: envelope?.recipients });
     return;
   }
@@ -98,7 +99,7 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
   const subject = parsed.subject ?? "(no subject)";
   const threadId = threadIdFor({ messageId, inReplyTo, references: refs });
 
-  for (const mailbox of mailboxes) {
+  for (const { mailbox, via } of deliveries) {
     const email: StoredEmail = {
       pk: mailboxPk(mailbox),
       sk: emailSk(receivedAt, messageId),
@@ -112,7 +113,7 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
       replyTo: toEmailAddresses(parsed.replyTo),
       subject,
       snippet,
-      searchText: makeSearchText({ from, to: toAddresses, cc: ccAddresses, subject, snippet }),
+      searchText: makeSearchText({ from, to: toAddresses, cc: ccAddresses, subject, snippet, deliveredVia: via }),
       ...bodies,
       inReplyTo,
       references: refs,
@@ -125,6 +126,7 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
       starred: false,
       labels: [],
       folder,
+      deliveredVia: via,
     };
 
     try {
@@ -138,7 +140,7 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
       }
       throw err;
     }
-    logger.info("Stored email", { mailbox, messageId, folder });
+    logger.info("Stored email", { mailbox, messageId, folder, via });
   }
 
   metrics.addMetric(spam ? "SpamIngested" : "EmailsIngested", MetricUnit.Count, 1);
@@ -146,27 +148,82 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
 }
 
 /**
- * Maps recipient addresses to existing users on this domain. Plus-addressed
- * mail (user+tag@domain) is delivered to the base mailbox.
+ * Maps recipient addresses to the mailboxes they deliver to on this domain.
+ * Plus-addressed mail (name+tag@domain) goes to the base address, which is
+ * either a user or an enabled alias that delivers to its owner. Each mailbox
+ * gets one copy; mail addressed to a user directly isn't marked as via an alias.
+ * A mailbox only gets mail while its owner's profile exists and isn't being
+ * deleted, so delivery can't bring back data for a deleted user.
  */
-async function localMailboxes(recipients: string[]): Promise<string[]> {
+async function localMailboxes(recipients: string[]): Promise<{ mailbox: string; via?: string }[]> {
   const candidates = [...new Set(
     recipients
       .map(r => r.toLowerCase().trim())
       .filter(r => r.endsWith(`@${DOMAIN}`))
       .map(r => r.replace(/\+[^@]*@/, "@")),
-  )];
+  )].slice(0, 50); // two keys each, and BatchGet takes at most 100
   if (!candidates.length) return [];
 
-  const res = await ddb.send(new BatchGetCommand({
-    RequestItems: {
-      [TABLE]: {
-        Keys: candidates.slice(0, 100).map(email => ({ pk: `user#${email}`, sk: "profile" })),
-        ProjectionExpression: "email",
+  const items = await batchGet(candidates.flatMap(address => [
+    { pk: `user#${address}`, sk: "profile" },
+    aliasKey(address),
+  ]));
+
+  const profiles = new Map<string, { deleting?: number }>();
+  for (const item of items) {
+    if (String(item.pk).startsWith("user#")) profiles.set(item.email as string, item);
+  }
+
+  const deliveries = new Map<string, string | undefined>();
+  for (const email of profiles.keys()) deliveries.set(email, undefined);
+  const viaAlias = new Map<string, string>();
+  for (const item of items as Partial<Alias>[]) {
+    if (!String(item.pk).startsWith("alias#")) continue;
+    if (!item.enabled || item.deletedAt) {
+      logger.info(item.deletedAt ? "Dropping mail for deleted alias" : "Dropping mail for disabled alias", { alias: item.address });
+      continue;
+    }
+    if (!deliveries.has(item.owner!) && !viaAlias.has(item.owner!)) viaAlias.set(item.owner!, item.address!);
+  }
+
+  // Owners reached only through an alias haven't been looked up yet.
+  const unseen = [...viaAlias.keys()].filter(owner => !profiles.has(owner));
+  for (let i = 0; i < unseen.length; i += 100) {
+    for (const item of await batchGet(unseen.slice(i, i + 100).map(owner => ({ pk: `user#${owner}`, sk: "profile" })))) {
+      profiles.set(item.email as string, item);
+    }
+  }
+  for (const [owner, via] of viaAlias) deliveries.set(owner, via);
+
+  return [...deliveries]
+    .filter(([mailbox]) => {
+      const profile = profiles.get(mailbox);
+      if (!profile || profile.deleting) {
+        logger.info("Dropping mail for a user that's gone or being deleted", { mailbox });
+        return false;
+      }
+      return true;
+    })
+    .map(([mailbox, via]) => ({ mailbox, via }));
+}
+
+async function batchGet(keys: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+  const items: Record<string, unknown>[] = [];
+  let pending: Record<string, unknown>[] | undefined = keys;
+  while (pending?.length) {
+    const res: BatchGetCommandOutput = await ddb.send(new BatchGetCommand({
+      RequestItems: {
+        [TABLE]: {
+          Keys: pending,
+          ProjectionExpression: "pk, email, address, #owner, enabled, deletedAt, deleting",
+          ExpressionAttributeNames: { "#owner": "owner" },
+        },
       },
-    },
-  }));
-  return (res.Responses?.[TABLE] ?? []).map(u => u.email as string);
+    }));
+    items.push(...(res.Responses?.[TABLE] ?? []));
+    pending = res.UnprocessedKeys?.[TABLE]?.Keys;
+  }
+  return items;
 }
 
 async function storeAttachments(

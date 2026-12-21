@@ -16,6 +16,7 @@
   let newDisplayName = $state("");
   let newPassword = $state("");
   let newIsAdmin = $state(false);
+  let newAliases = $state("");
   let creating = $state(false);
   let createError = $state("");
   let createMsg = $state("");
@@ -28,7 +29,9 @@
 
   async function load() {
     loading = true; loadError = "";
-    try { users = await api.listUsers(); }
+    try {
+      users = await api.listUsers();
+    }
     catch (e) { loadError = (e as Error).message; }
     finally { loading = false; }
   }
@@ -39,9 +42,12 @@
     }
     createError = ""; createMsg = ""; creating = true;
     try {
-      await api.createUser(newEmail, newPassword, newDisplayName, newIsAdmin);
-      createMsg = `User ${newEmail} created.`;
-      newEmail = ""; newDisplayName = ""; newPassword = ""; newIsAdmin = false;
+      const aliasNames = newAliases.split(/[\s,]+/).map(a => a.trim()).filter(Boolean);
+      const created = await api.createUser(newEmail, newPassword, newDisplayName, newIsAdmin, aliasNames);
+      createMsg = created.aliases.length
+        ? `User ${created.email} created with ${created.aliases.length} alias${created.aliases.length === 1 ? "" : "es"}.`
+        : `User ${created.email} created.`;
+      newEmail = ""; newDisplayName = ""; newPassword = ""; newIsAdmin = false; newAliases = "";
       await load();
     } catch (e) {
       createError = (e as Error).message;
@@ -104,6 +110,11 @@
                 {#if user.isAdmin}
                   <span class="badge badge-admin">admin</span>
                 {/if}
+                <a
+                  class="badge badge-aliases"
+                  href={user.email === auth.email ? "/admin/aliases" : `/admin/aliases?owner=${encodeURIComponent(user.email)}`}
+                  title="Manage aliases"
+                >{user.aliasCount ?? 0} alias{user.aliasCount === 1 ? "" : "es"}</a>
               </div>
               {#if user.email !== auth.email}
                 <div class="user-actions">
@@ -148,6 +159,11 @@
       <div class="field">
         <label for="newPassword">Password</label>
         <input id="newPassword" type="password" bind:value={newPassword} autocomplete="new-password" />
+      </div>
+      <div class="field">
+        <label for="newAliases">Aliases <span class="optional">(optional)</span></label>
+        <input id="newAliases" type="text" bind:value={newAliases} placeholder="promo-company, newsletters" autocapitalize="off" spellcheck="false" />
+        <span class="hint">Names separated by commas. Each delivers to this user's inbox.</span>
       </div>
     </div>
     <label class="checkbox-label">
@@ -248,6 +264,8 @@
   }
   .badge-admin { background: var(--accent-dim); color: var(--accent-dim-text); }
   .badge-self  { background: var(--bg-raised); color: var(--text-muted); }
+  .badge-aliases { background: var(--bg-raised); color: var(--text-secondary); text-decoration: none; }
+  .badge-aliases:hover { color: var(--accent); }
 
   .user-actions {
     display: flex;
@@ -273,9 +291,11 @@
     margin-bottom: 12px;
   }
 
-  .form-grid .field:last-child {
+  .form-grid .field:nth-child(n + 3) {
     grid-column: span 2;
   }
+  .optional { font-weight: 400; color: var(--text-muted); }
+  .hint { font-size: 0.75rem; color: var(--text-muted); }
 
   .field {
     display: flex;

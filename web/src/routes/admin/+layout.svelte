@@ -41,6 +41,9 @@
           <span class="email">{auth.email}</span>
         </span>
       </a>
+      <a href="/admin/aliases" class="folder" class:active={page.url.pathname === "/admin/aliases"}>
+        <Icon name="at-sign" size={19} /><span class="label">Aliases</span>
+      </a>
       {#if auth.isAdmin}
         <a href="/admin/users" class="folder" class:active={page.url.pathname === "/admin/users"}>
           <Icon name="users" size={19} /><span class="label">Users</span>

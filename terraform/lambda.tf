@@ -19,6 +19,11 @@ locals {
     JWT_SECRET_PARAM        = aws_ssm_parameter.jwt_secret.name
     SES_CONFIG_SET          = aws_ses_configuration_set.main.name
     WEB_ORIGIN              = "https://${local.web_fqdn}"
+    MAX_ALIASES_PER_USER    = tostring(var.max_aliases_per_user)
+    ALIAS_CUSTOM_NAMES      = var.alias_custom_names
+    RESERVED_ALIAS_NAMES    = join(",", var.reserved_alias_names)
+    # Its local part is reserved for aliases.
+    DMARC_REPORT_EMAIL      = var.dmarc_report_email
     POWERTOOLS_SERVICE_NAME = "dork-mail"
     LOG_LEVEL               = "INFO"
   }
