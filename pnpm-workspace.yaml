@@ -7,8 +7,7 @@ allowBuilds:
   esbuild: true
 
 overrides:
-  "cookie@<0.7.0": "^0.7.0"
-  serialize-javascript: ">=7.0.5"
+  "readdir-glob@3>minimatch": "^11.0.8"
 
 allowedDeprecatedVersions:
   sourcemap-codec: "1.4.8"

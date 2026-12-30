@@ -80,6 +80,16 @@ export async function session() {
   );
 }
 
+export function pushSettings() {
+  return request<{ publicKey?: string; endpoint?: string; previews?: boolean }>("GET", "/auth/push");
+}
+
+export function savePush(subscription: PushSubscription | null, previews = false) {
+  return request<void>("POST", "/auth/push", {
+    subscription: subscription && { ...subscription.toJSON(), previews },
+  });
+}
+
 export async function logout() {
   return request<void>("POST", "/auth/logout", undefined, true);
 }

@@ -11,6 +11,7 @@ output "deploy_config" {
     }
     web_bucket              = aws_s3_bucket.web.id
     web_origin              = "https://${local.web_fqdn}"
+    web_push                = nonsensitive(var.web_push != null)
     cloudfront_distribution = aws_cloudfront_distribution.web.id
     table                   = aws_dynamodb_table.main.name
     email_bucket            = aws_s3_bucket.emails.id

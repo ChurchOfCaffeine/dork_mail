@@ -21,6 +21,7 @@ interface DeployConfig {
   functions: Record<string, string>;
   web_bucket: string;
   web_origin: string;
+  web_push?: boolean;
   cloudfront_distribution: string;
 }
 
@@ -31,7 +32,7 @@ const pin = JSON.parse(readFileSync(resolve(repoRoot, "scripts/bulwark-lite.json
 // and the files this deploy writes with Dork Mail's name and icons instead.
 const BULWARK_SKIP = new Set([
   "config.json", "lite-build.json", "_redirects", "_headers", "Caddyfile.example", "nginx.conf.example", "LITE-README.md",
-  "manifest.webmanifest", "apple-touch-icon.png", "branding/Bulwark_Favicon.svg",
+  "manifest.webmanifest", "apple-touch-icon.png", "branding/Bulwark_Favicon.svg", "policy.json",
 ]);
 
 const MIME_TYPES: Record<string, string> = {
@@ -169,6 +170,15 @@ async function main() {
   };
   delete liteConfig._comment;
 
+  const policy = JSON.parse(readFileSync(resolve(liteDir, "policy.json"), "utf8"));
+  // Bulwark opens accountManagementUrl in a new tab, outside the Home Screen app on iOS.
+  if (config.web_push) {
+    policy.defaultSidebarApps = [{
+      id: "notifications", name: "Notifications", icon: "Bell", openMode: "inline",
+      url: `${config.web_origin}/admin/account`, showOnMobile: true,
+    }];
+  }
+
   // Bulwark's manifest names the installed app "Bulwark Webmail" and config.json can't change it.
   const manifest = {
     ...JSON.parse(readFileSync(resolve(liteDir, "manifest.webmanifest"), "utf8")),
@@ -186,6 +196,7 @@ async function main() {
   console.log(`Uploading config and admin app (${admin.length} files)...`);
   await uploadAll(s3, config.web_bucket, [
     { key: "config.json", body: Buffer.from(JSON.stringify(liteConfig, null, 2)) },
+    { key: "policy.json", body: Buffer.from(JSON.stringify(policy, null, 2)) },
     { key: "manifest.webmanifest", body: Buffer.from(JSON.stringify(manifest, null, 2)) },
     { key: "apple-touch-icon.png", body: readFileSync(resolve(repoRoot, "web/static/icon-192.png")) },
     // Linked from Bulwark's prerendered HTML before config.json's faviconUrl applies.

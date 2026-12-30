@@ -123,6 +123,7 @@ export const handler = withErrors(logger, async (event: APIGatewayProxyEvent): P
   if (method === "GET"  && path === "/.well-known/oauth-authorization-server") return oauthMetadata();
   if (method === "POST" && path === "/api/auth/session") return session(event);
   if (method === "POST" && path === "/api/auth/logout") return logout(event);
+  if (path === "/api/auth/push") return pushSettings(event);
   if (method === "POST" && path.endsWith("/login")) return login(event);
   if (method === "GET"  && path.endsWith("/users")) return listUsers(event);
   if (method === "POST" && path.endsWith("/users")) return createUser(event);
@@ -248,16 +249,16 @@ const refreshKey = (refreshToken: string) => ({
 });
 
 /** The user and client a live refresh token belongs to, or null when it's unknown, expired, or its user is gone. */
-async function refreshTokenOwner(refreshToken: string): Promise<{ user: User; clientId: string } | null> {
+async function refreshTokenOwner(refreshToken: string): Promise<{ user: User; clientId: string; push?: DevicePush } | null> {
   if (!refreshToken) return null;
   const key = refreshKey(refreshToken);
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: key }));
+  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true }));
   if (!res.Item || res.Item.expiresAt < nowSeconds()) return null;
   const user = await getUser(key.pk.slice("user#".length));
-  return user ? { user, clientId: (res.Item.clientId as string | undefined) ?? "" } : null;
+  return user ? { user, clientId: (res.Item.clientId as string | undefined) ?? "", push: res.Item.push } : null;
 }
 
-async function issueRefreshToken(user: User, clientId: string): Promise<string> {
+async function issueRefreshToken(user: User, clientId: string, push?: DevicePush): Promise<string> {
   const refreshToken = `${Buffer.from(user.email).toString("base64url")}.${randomBytes(32).toString("base64url")}`;
   await ddb.send(new PutCommand({
     TableName: TABLE,
@@ -265,6 +266,7 @@ async function issueRefreshToken(user: User, clientId: string): Promise<string> 
       pk: `user#${user.email}`,
       sk: refreshSk(refreshToken),
       clientId,
+      push,
       createdAt: new Date().toISOString(),
       expiresAt: nowSeconds() + REFRESH_TOKEN_TTL_SECONDS,
       ttl: nowSeconds() + REFRESH_TOKEN_TTL_SECONDS,
@@ -280,9 +282,9 @@ async function retireRefreshToken(refreshToken: string): Promise<void> {
     await ddb.send(new UpdateCommand({
       TableName: TABLE,
       Key: refreshKey(refreshToken),
-      UpdateExpression: "SET expiresAt = :until, #ttl = :until",
+      UpdateExpression: "SET expiresAt = :until, #ttl = :until REMOVE #push",
       ConditionExpression: "expiresAt > :until",
-      ExpressionAttributeNames: { "#ttl": "ttl" },
+      ExpressionAttributeNames: { "#ttl": "ttl", "#push": "push" },
       ExpressionAttributeValues: { ":until": until },
     }));
   } catch (err) {
@@ -382,7 +384,7 @@ async function token(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult
     const presented = form.get("refresh_token") ?? "";
     const owner = await refreshTokenOwner(presented);
     if (!owner || owner.clientId !== (form.get("client_id") ?? "")) return invalid();
-    const refreshToken = await issueRefreshToken(owner.user, owner.clientId);
+    const refreshToken = await issueRefreshToken(owner.user, owner.clientId, owner.push);
     await retireRefreshToken(presented);
     // The cookie follows the admin app's session only, not every account signed in to Bulwark.
     const cookie = sessionCookie(event);
@@ -395,6 +397,52 @@ async function token(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult
   }
 
   return oauth(400, { error: "unsupported_grant_type" });
+}
+
+type DevicePush = import("web-push").PushSubscription & { previews: boolean };
+
+function validSubscription(push: DevicePush): boolean {
+  if (typeof push?.endpoint !== "string" || push.endpoint.length > 2048 ||
+      typeof push.keys?.auth !== "string" || !/^[\w-]{22}$/.test(push.keys.auth) ||
+      typeof push.keys.p256dh !== "string" || !/^[\w-]{87}$/.test(push.keys.p256dh)) return false;
+  if (!URL.canParse(push.endpoint)) return false;
+  const url = new URL(push.endpoint);
+  if (url.protocol !== "https:" || url.port || url.username || url.password || url.pathname === "/") return false;
+  return url.hostname === "fcm.googleapis.com" || url.hostname === "updates.push.services.mozilla.com" ||
+    url.hostname === "push.apple.com" || url.hostname.endsWith(".push.apple.com") ||
+    url.hostname.endsWith(".notify.windows.com");
+}
+
+async function pushSettings(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
+  const publicKey = process.env.VAPID_PUBLIC_KEY;
+  if (!publicKey) return json(200, { ok: true, data: {} });
+  const token = sessionCookie(event);
+  const owner = await refreshTokenOwner(token);
+  if (!owner || owner.user.email !== caller(event).email) return json(401, { ok: false, error: "Session expired" });
+  if (event.httpMethod === "GET") {
+    return json(200, { ok: true, data: { publicKey, endpoint: owner.push?.endpoint, previews: owner.push?.previews } });
+  }
+  const push = parseBody<{ subscription: DevicePush | null }>(event.body)?.subscription;
+  if (push !== null && (!push || !validSubscription(push))) {
+    return json(400, { ok: false, error: "Invalid or unsupported push subscription" });
+  }
+  const subscription = push && {
+    endpoint: push.endpoint,
+    keys: { auth: push.keys.auth, p256dh: push.keys.p256dh },
+    previews: push.previews === true,
+  };
+  await ddb.send(new UpdateCommand({
+    TableName: TABLE,
+    Key: refreshKey(token),
+    ConditionExpression: "expiresAt > :now",
+    UpdateExpression: push ? "SET #push = :push" : "REMOVE #push",
+    ExpressionAttributeNames: { "#push": "push" },
+    ExpressionAttributeValues: {
+      ":now": nowSeconds() + REFRESH_REUSE_GRACE_SECONDS,
+      ":push": subscription ?? undefined,
+    },
+  }));
+  return json(200, { ok: true });
 }
 
 async function revoke(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {

@@ -223,7 +223,7 @@
     {/if}
 
     <!-- ─── Your Email Identity ──────────────────────────────────────── -->
-    <section class="card" class:identity-verified={selfIdentity?.status === "Success"} class:identity-pending={selfIdentity && selfIdentity.status !== "Success"} class:identity-missing={!selfIdentity}>
+    <section class={["card", !selfIdentity ? "identity-missing" : selfIdentity.status === "Success" ? "identity-verified" : "identity-pending"]}>
       <div class="identity-header">
         <div class="identity-info">
           <h2>Your Email Identity</h2>
@@ -348,18 +348,18 @@
           <thead><tr><th>Type</th><th>Name</th><th>Value</th><th></th></tr></thead>
           <tbody>
             {#each dns.mx as r}
-              <tr><td>MX</td><td>{r.name}</td><td class="mono">{r.value}</td><td class:ok={r.correct} class:bad={!r.correct}>{r.correct ? "✓" : "✗"}</td></tr>
+              <tr><td>MX</td><td>{r.name}</td><td class="mono">{r.value}</td><td class={r.correct ? "ok" : "bad"}>{r.correct ? "✓" : "✗"}</td></tr>
             {/each}
             {#if dns.spf}
-              <tr><td>SPF</td><td>{dns.spf.name}</td><td class="mono">{dns.spf.value}</td><td class:ok={dns.spf.correct} class:bad={!dns.spf.correct}>{dns.spf.correct ? "✓" : "✗"}</td></tr>
+              <tr><td>SPF</td><td>{dns.spf.name}</td><td class="mono">{dns.spf.value}</td><td class={dns.spf.correct ? "ok" : "bad"}>{dns.spf.correct ? "✓" : "✗"}</td></tr>
             {:else}
               <tr><td>SPF</td><td colspan="2" class="missing">Missing</td><td class="bad">✗</td></tr>
             {/if}
             {#each dns.dkim as r}
-              <tr><td>DKIM</td><td class="mono small">{r.name}</td><td class="mono small">{r.value}</td><td class:ok={r.correct} class:bad={!r.correct}>{r.correct ? "✓" : "✗"}</td></tr>
+              <tr><td>DKIM</td><td class="mono small">{r.name}</td><td class="mono small">{r.value}</td><td class={r.correct ? "ok" : "bad"}>{r.correct ? "✓" : "✗"}</td></tr>
             {/each}
             {#if dns.dmarc}
-              <tr><td>DMARC</td><td>{dns.dmarc.name}</td><td class="mono">{dns.dmarc.value}</td><td class:ok={dns.dmarc.correct} class:bad={!dns.dmarc.correct}>{dns.dmarc.correct ? "✓" : "✗"}</td></tr>
+              <tr><td>DMARC</td><td>{dns.dmarc.name}</td><td class="mono">{dns.dmarc.value}</td><td class={dns.dmarc.correct ? "ok" : "bad"}>{dns.dmarc.correct ? "✓" : "✗"}</td></tr>
             {:else}
               <tr><td>DMARC</td><td colspan="2" class="missing">Missing</td><td class="bad">✗</td></tr>
             {/if}

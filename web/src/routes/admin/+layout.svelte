@@ -23,7 +23,7 @@
 {/if}
 
 <div class="shell">
-  <aside class="sidebar" class:open={ui.drawerOpen} aria-label="Admin">
+  <aside class={["sidebar", { open: ui.drawerOpen }]} aria-label="Admin">
     <div class="brand">
       <img src="/icon.svg" alt="" width="28" height="28" />
       <span>Dork Mail</span>
@@ -34,21 +34,21 @@
     </a>
 
     <nav class="folders">
-      <a href="/admin/account" class="folder" class:active={page.url.pathname === "/admin/account"}>
+      <a href="/admin/account" class={["folder", { active: page.url.pathname === "/admin/account" }]}>
         <Icon name="user" size={19} />
         <span class="label account">
           <span>{auth.displayName || "Account"}</span>
           <span class="email">{auth.email}</span>
         </span>
       </a>
-      <a href="/admin/aliases" class="folder" class:active={page.url.pathname === "/admin/aliases"}>
+      <a href="/admin/aliases" class={["folder", { active: page.url.pathname === "/admin/aliases" }]}>
         <Icon name="at-sign" size={19} /><span class="label">Aliases</span>
       </a>
       {#if auth.isAdmin}
-        <a href="/admin/users" class="folder" class:active={page.url.pathname === "/admin/users"}>
+        <a href="/admin/users" class={["folder", { active: page.url.pathname === "/admin/users" }]}>
           <Icon name="users" size={19} /><span class="label">Users</span>
         </a>
-        <a href="/admin/setup" class="folder" class:active={page.url.pathname === "/admin/setup"}><Icon name="globe" size={19} /><span class="label">Setup / DNS</span></a>
+        <a href="/admin/setup" class={["folder", { active: page.url.pathname === "/admin/setup" }]}><Icon name="globe" size={19} /><span class="label">Setup / DNS</span></a>
       {/if}
     </nav>
 

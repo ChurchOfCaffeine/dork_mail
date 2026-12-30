@@ -22,6 +22,20 @@ resource "aws_iam_role_policy_attachment" "email_ingest_basic" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
+resource "aws_iam_role_policy" "email_ingest_push" {
+  count = nonsensitive(var.web_push != null) ? 1 : 0
+  name  = "read-vapid-key"
+  role  = aws_iam_role.email_ingest.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["ssm:GetParameter"]
+      Resource = aws_ssm_parameter.vapid_private_key[0].arn
+    }]
+  })
+}
+
 resource "aws_iam_role_policy" "email_ingest_inline" {
   name = "email-ingest-perms"
   role = aws_iam_role.email_ingest.id

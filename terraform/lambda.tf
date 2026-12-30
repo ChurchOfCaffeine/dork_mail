@@ -8,7 +8,8 @@
 # trace header, so no traces are recorded.
 
 locals {
-  lambda_runtime = "nodejs24.x"
+  lambda_runtime   = "nodejs24.x"
+  vapid_public_key = var.web_push == null ? "" : nonsensitive(var.web_push.publicKey)
 
   lambda_env_common = {
     TABLE_NAME              = aws_dynamodb_table.main.name
@@ -56,7 +57,12 @@ resource "aws_lambda_function" "email_ingest" {
   memory_size = 1024
 
   tracing_config { mode = "PassThrough" }
-  environment { variables = local.lambda_env_common }
+  environment {
+    variables = merge(local.lambda_env_common, {
+      VAPID_PUBLIC_KEY    = local.vapid_public_key
+      VAPID_PRIVATE_PARAM = try(aws_ssm_parameter.vapid_private_key[0].name, "")
+    })
+  }
 
   lifecycle {
     ignore_changes = [filename, source_code_hash]
@@ -159,7 +165,9 @@ resource "aws_lambda_function" "api_auth" {
   memory_size = 1024
 
   tracing_config { mode = "PassThrough" }
-  environment { variables = local.lambda_env_common }
+  environment {
+    variables = merge(local.lambda_env_common, { VAPID_PUBLIC_KEY = local.vapid_public_key })
+  }
 
   lifecycle {
     ignore_changes = [filename, source_code_hash]

@@ -1,6 +1,6 @@
 import { QueryCommand } from "@aws-sdk/lib-dynamodb";
-import { MAIL_FOLDERS, type EmailSummary, type MailFolder } from "@dork-mail/shared";
-import { FOLDER_INDEX, SUMMARY_FIELDS, emailSk, mailboxFolderKey } from "../lib/mail-store";
+import { MAIL_FOLDERS, type EmailSummary, type MailFolder, type StoredEmail } from "@dork-mail/shared";
+import { FOLDER_INDEX, SUMMARY_FIELDS, emailSk, htmlToText, loadBodies, mailboxFolderKey, mailboxPk } from "../lib/mail-store";
 import { readState, stateWithCounts } from "../lib/mail-state";
 import { MethodError, type Args, type Ctx } from "./context";
 import { hasAttachment, keywordsOf } from "./email";
@@ -16,17 +16,18 @@ const CONDITIONS = new Set([
 const MAX_LIMIT = 1000;
 const PAGE_SIZE = 500;
 
-function validate(filter: Filter | null | undefined): void {
+function validate(filter: Filter | null | undefined, fields: Set<string>): void {
   if (!filter) return;
   if ("operator" in filter) {
     if (!["AND", "OR", "NOT"].includes(filter.operator as string) || !Array.isArray(filter.conditions)) {
       throw new MethodError("invalidArguments", "Malformed filter operator");
     }
-    for (const c of filter.conditions as Filter[]) validate(c);
+    for (const c of filter.conditions as Filter[]) validate(c, fields);
     return;
   }
   for (const key of Object.keys(filter)) {
     if (!CONDITIONS.has(key)) throw new MethodError("unsupportedFilter", `Filter ${key} is not supported`);
+    fields.add(key);
   }
 }
 
@@ -35,7 +36,7 @@ const containsAll = (haystack: string, needle: string) => terms(needle).every(t 
 const addressText = (list: EmailSummary["to"] | undefined) =>
   (list ?? []).flatMap(a => [a.name, a.address]).filter(Boolean).join(" ").toLowerCase();
 
-function matches(filter: Filter | null | undefined, e: EmailSummary): boolean {
+function matches(filter: Filter | null | undefined, e: EmailSummary & Pick<StoredEmail, "bcc" | "bodyText" | "bodyHtml">): boolean {
   if (!filter) return true;
   if ("operator" in filter) {
     const results = (filter.conditions as Filter[]).map(c => matches(c, e));
@@ -54,11 +55,12 @@ function matches(filter: Filter | null | undefined, e: EmailSummary): boolean {
         case "hasKeyword": return keywords[(value as string).toLowerCase()] === true;
         case "notKeyword": return keywords[(value as string).toLowerCase()] !== true;
         case "hasAttachment": return hasAttachment(e.attachments) === value;
-        case "text": case "body": return containsAll(e.searchText ?? "", value as string);
+        case "text": return containsAll(e.searchText ?? "", value as string);
+        case "body": return containsAll((e.bodyText || htmlToText(e.bodyHtml ?? "")).toLowerCase(), value as string);
         case "from": return containsAll(addressText([e.from]), value as string);
         case "to": return containsAll(addressText(e.to), value as string);
         case "cc": return containsAll(addressText(e.cc), value as string);
-        case "bcc": return false;
+        case "bcc": return containsAll(addressText(e.bcc), value as string);
         case "subject": return containsAll(e.subject.toLowerCase(), value as string);
         default: return false;
       }
@@ -84,14 +86,20 @@ function scope(filter: Filter | null | undefined): { folders: MailFolder[]; afte
   return { folders, after, before };
 }
 
+function dateRange(after?: string, before?: string) {
+  return {
+    ":lo": after ? emailSk(new Date(after).toISOString(), "") : "ts#",
+    ":hi": before ? emailSk(new Date(before).toISOString(), "") : "ts$",
+  };
+}
+
 async function* folderStream(ctx: Ctx, folder: MailFolder, ascending: boolean, after?: string, before?: string) {
   const names: Record<string, string> = Object.fromEntries(SUMMARY_FIELDS.map((f, i) => [`#f${i}`, f]));
   const values: Record<string, unknown> = { ":mf": mailboxFolderKey(ctx.email, folder) };
   let range = "";
   if (after || before) {
     names["#sk"] = "sk";
-    values[":lo"] = after ? emailSk(new Date(after).toISOString(), "") : "ts#";
-    values[":hi"] = before ? emailSk(new Date(before).toISOString(), "") : "ts$";
+    Object.assign(values, dateRange(after, before));
     range = " AND #sk BETWEEN :lo AND :hi";
   }
   let startKey: Record<string, unknown> | undefined;
@@ -108,6 +116,27 @@ async function* folderStream(ctx: Ctx, folder: MailFolder, ascending: boolean, a
       ExclusiveStartKey: startKey,
     }));
     for (const item of res.Items ?? []) yield item as EmailSummary;
+    startKey = res.LastEvaluatedKey;
+  } while (startKey);
+}
+
+// The folder index doesn't project Bcc or message bodies.
+async function* mailboxStream(ctx: Ctx, folders: MailFolder[], ascending: boolean, bodies: boolean, after?: string, before?: string) {
+  if (!folders.length) return;
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const res = await ctx.ddb.send(new QueryCommand({
+      TableName: ctx.table,
+      KeyConditionExpression: "pk = :pk AND sk BETWEEN :lo AND :hi",
+      ExpressionAttributeValues: { ":pk": mailboxPk(ctx.email), ...dateRange(after, before) },
+      ScanIndexForward: ascending,
+      ExclusiveStartKey: startKey,
+    }));
+    for (const item of (res.Items ?? []) as StoredEmail[]) {
+      if (!folders.includes(item.folder)) continue;
+      if (bodies && item.bodyKey) await loadBodies(ctx.s3, ctx.bucket, item);
+      yield item;
+    }
     startKey = res.LastEvaluatedKey;
   } while (startKey);
 }
@@ -144,7 +173,8 @@ function sortDirection(sort: unknown): boolean {
 
 export async function emailQuery(ctx: Ctx, args: Args): Promise<Args> {
   const filter = args.filter as Filter | null | undefined;
-  validate(filter);
+  const fields = new Set<string>();
+  validate(filter, fields);
   const ascending = sortDirection(args.sort);
   const collapse = args.collapseThreads === true;
   const limit = Math.min(Math.max(Number(args.limit ?? MAX_LIMIT) || 0, 0), MAX_LIMIT);
@@ -176,7 +206,10 @@ export async function emailQuery(ctx: Ctx, args: Args): Promise<Args> {
   let anchorIndex = -1;
   const all: string[] | null = position < 0 || anchor !== undefined ? [] : null;
 
-  for await (const e of merged(ctx, validFolders, ascending, after, before)) {
+  const stream = fields.has("body") || fields.has("bcc")
+    ? mailboxStream(ctx, validFolders, ascending, fields.has("body"), after, before)
+    : merged(ctx, validFolders, ascending, after, before);
+  for await (const e of stream) {
     if (!matches(filter, e)) continue;
     if (collapse) {
       if (seenThreads.has(e.threadId)) continue;

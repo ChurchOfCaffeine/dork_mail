@@ -157,7 +157,7 @@
       {#if settings.customNames}
       <div class="field">
         <label for="localPart">Name</label>
-        <div class="address-input" class:invalid={nameError}>
+        <div class={["address-input", { invalid: nameError }]}>
           <input
             id="localPart"
             type="text"
@@ -203,7 +203,7 @@
       {:else}
         <ul class="alias-list">
           {#each list as alias (alias.address)}
-            <li class="alias-row" class:disabled={!alias.enabled}>
+            <li class={["alias-row", { disabled: !alias.enabled }]}>
               <div class="alias-info">
                 <span class="address">{alias.address}</span>
                 <span class="meta">
@@ -219,8 +219,7 @@
                   <Icon name="copy" size={18} />
                 </button>
                 <button
-                  class="switch"
-                  class:on={alias.enabled}
+                  class={["switch", { on: alias.enabled }]}
                   role="switch"
                   aria-checked={alias.enabled}
                   aria-label="{alias.enabled ? 'Disable' : 'Enable'} {alias.address}"

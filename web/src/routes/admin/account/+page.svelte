@@ -2,6 +2,7 @@
   import { auth } from "#lib/stores/auth.svelte.ts";
   import * as api from "#lib/api/client.ts";
   import PageHeader from "#lib/components/PageHeader.svelte";
+  import Notifications from "#lib/components/Notifications.svelte";
 
   let currentPassword = $state("");
   let newPassword = $state("");
@@ -36,6 +37,8 @@
 <div class="scroll">
   <div class="page">
     <p class="hint">Your display name and signature are in the mail app's identity settings.</p>
+
+    <Notifications />
 
     <form class="card" onsubmit={changePassword}>
       <h2>Change password</h2>

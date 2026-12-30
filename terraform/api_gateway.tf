@@ -150,6 +150,8 @@ moved {
 # Protected routes
 locals {
   protected_routes = {
+    "GET /api/auth/push"                             = aws_apigatewayv2_integration.auth.id
+    "POST /api/auth/push"                            = aws_apigatewayv2_integration.auth.id
     "GET /api/auth/users"                            = aws_apigatewayv2_integration.auth.id
     "POST /api/auth/users"                           = aws_apigatewayv2_integration.auth.id
     "PATCH /api/auth/users/{email}"                  = aws_apigatewayv2_integration.auth.id

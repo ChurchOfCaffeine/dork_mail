@@ -19,6 +19,7 @@ import {
 import { CommitConflict, commitChange, countDelta } from "../lib/mail-state";
 import { emailIdFor } from "../jmap/ids";
 import { aliasKey } from "../lib/aliases";
+import { notifyInbox } from "./push";
 
 const logger = new Logger({ serviceName: "email-ingest" });
 const metrics = new Metrics({ namespace: "DorkMail", serviceName: "email-ingest" });
@@ -99,6 +100,7 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
   const subject = parsed.subject ?? "(no subject)";
   const threadId = threadIdFor({ messageId, inReplyTo, references: refs });
 
+  const notifications: Promise<void>[] = [];
   for (const { mailbox, via } of deliveries) {
     const email: StoredEmail = {
       pk: mailboxPk(mailbox),
@@ -141,7 +143,13 @@ async function ingestOne(bucket: string, key: string, envelope?: Envelope): Prom
       throw err;
     }
     logger.info("Stored email", { mailbox, messageId, folder, via });
+    if (!spam && process.env.VAPID_PUBLIC_KEY) {
+      notifications.push(notifyInbox(ddb, mailbox, email).catch(() => {
+        logger.warn("Could not send inbox notifications", { mailbox });
+      }));
+    }
   }
+  await Promise.all(notifications);
 
   metrics.addMetric(spam ? "SpamIngested" : "EmailsIngested", MetricUnit.Count, 1);
   metrics.publishStoredMetrics();

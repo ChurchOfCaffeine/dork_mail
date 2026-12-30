@@ -5,7 +5,7 @@
 
 <div class="toasts" aria-live="polite">
   {#each toasts.list as t (t.id)}
-    <div class="toast" class:error={t.kind === "error"} role="status" transition:fly={{ y: 24, duration: 180 }}>
+    <div class={["toast", { error: t.kind === "error" }]} role="status" transition:fly={{ y: 24, duration: 180 }}>
       <span class="msg">{t.message}</span>
       {#if t.action}
         <button class="action" onclick={() => { t.action!.run(); toasts.dismiss(t.id); }}>{t.action.label}</button>

@@ -5,3 +5,10 @@ resource "aws_ssm_parameter" "jwt_secret" {
   value       = var.jwt_secret
   description = "JWT signing secret for Dork Mail"
 }
+
+resource "aws_ssm_parameter" "vapid_private_key" {
+  count = nonsensitive(var.web_push != null) ? 1 : 0
+  name  = "/${local.name_prefix}/vapid-private-key"
+  type  = "SecureString"
+  value = var.web_push.privateKey
+}

@@ -27,6 +27,13 @@ variable "jwt_secret" {
   sensitive   = true
 }
 
+variable "web_push" {
+  description = "VAPID keys from pnpm --filter @dork-mail/functions exec web-push generate-vapid-keys --json. Leave null to disable notifications."
+  type        = object({ publicKey = string, privateKey = string })
+  sensitive   = true
+  default     = null
+}
+
 variable "admin_email" {
   description = "Email address of the initial admin user. Must match a mailbox on var.domain."
   type        = string
